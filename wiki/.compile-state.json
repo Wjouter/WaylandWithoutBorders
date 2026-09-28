@@ -1,0 +1,7 @@
+{
+  "last_compiled": "2026-09-28",
+  "topics": ["protocol", "network", "input", "capture", "clipboard", "config", "entrypoint", "config-gui", "filetransfer", "selfupdate", "infrastructure"],
+  "concepts": ["serialized-crypto-writes", "release-held-state-on-transition", "wayland-x11-dual-path"],
+  "source_locations": ["./"],
+  "total_sources_scanned": 67
+}
