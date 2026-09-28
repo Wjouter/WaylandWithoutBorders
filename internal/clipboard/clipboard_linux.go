@@ -10,14 +10,13 @@ import (
 	"compress/flate"
 	"context"
 	"encoding/binary"
-	"encoding/hex"
+	"errors"
 	"fmt"
 	"html"
 	"io"
 	"log/slog"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -33,50 +32,72 @@ const (
 	textTypeSep   = "{4CFF57F7-BEDD-43d5-AE8F-27A61E886F2F}"
 	maxInlineSize = 1048576     // 1 MB — max for inline TCP send
 	maxRecvBuf    = 2 * 1048576 // 2 MB — max in-flight clipboard receive buffer
+	// PowerToys remembers a large/file clipboard beat for 30 seconds and pulls
+	// it only when the cursor switches onto the receiving machine. Mirroring
+	// that timing avoids downloading every Windows copy immediately.
+	remoteClipboardTimeout = 30 * time.Second
+
+	// maxDecompressedSize caps the inflated size of an inbound clipboard payload.
+	// maxRecvBuf only bounds the *compressed* bytes; DEFLATE can expand ~1000:1,
+	// so without an output cap a few MB of crafted data can inflate to gigabytes
+	// and exhaust memory (decompression bomb). 64 MiB accommodates large,
+	// high-resolution clipboard images while bounding worst-case allocation.
+	maxDecompressedSize = 64 * 1048576
 )
+
+var errDecompressedTooLarge = errors.New("decompressed clipboard exceeds size limit")
 
 // Manager handles clipboard synchronization.
 type Manager struct {
+	// OnFileCopy is invoked when the local clipboard holds a file selection.
+	// File bytes do not travel over the clipboard packet stream, so the actual
+	// transfer belongs to the file channel; nil disables file sending.
+	OnFileCopy func(paths []string)
+
 	conn        *network.Conn
 	display     string
-	key         string     // security key — for the separate file-transfer channel
-	host        string     // remote host — to pull files from
-	basePort    int        // file-transfer port (MessagePort-1)
 	lastHash    string     // hash of last clipboard content we sent
-	localFile   string     // local file currently on the clipboard, offered to peers
 	sendMu      sync.Mutex // serializes sendText/sendImage so their packet sequences never interleave on the wire
 	mu          sync.Mutex
 	recvBuf     bytes.Buffer // accumulates incoming clipboard chunks
 	receiving   bool
 	recvIsImage bool
 	justSet     time.Time // when we last set clipboard from remote — suppress re-send
+	pendingPull uint32    // remote ID whose large/file clipboard is waiting
+	pendingAt   time.Time // when the pending Clipboard beat arrived
 	stopCh      chan struct{}
 	wg          sync.WaitGroup // tracks pollClipboard goroutine for clean shutdown
+
+	// Inbound files are private clipboard backing storage, not downloads. The
+	// file manager copies from this hidden path only when the user pastes.
+	fileMu           sync.Mutex
+	stageRoot        string
+	setFileClipboard func(string) error
 }
 
-// NewManager creates a clipboard manager. key/host/basePort enable file transfer
-// over the separate MWB clipboard channel; pass an empty key to disable it.
-func NewManager(conn *network.Conn, display, key, host string, basePort int) *Manager {
-	return &Manager{
-		conn:     conn,
-		display:  display,
-		key:      key,
-		host:     host,
-		basePort: basePort,
-		stopCh:   make(chan struct{}),
+// NewManager creates a clipboard manager.
+func NewManager(conn *network.Conn, display string) *Manager {
+	m := &Manager{
+		conn:    conn,
+		display: display,
+		stopCh:  make(chan struct{}),
 	}
+	m.stageRoot = defaultStageRoot()
+	m.setFileClipboard = m.setLocalFileClipboard
+	return m
 }
 
 // Start begins monitoring the local clipboard for changes.
 func (m *Manager) Start() {
+	// A connection/restart is not a clipboard change. Baseline the selection
+	// already owned by Linux so it is not pushed to Windows as if the user had
+	// just copied it. Only changes observed after Start are transmitted.
+	m.seedLocalClipboardHash()
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
 		m.pollClipboard()
 	}()
-	if m.key != "" {
-		go m.serveFiles() // serve files to peers that pull from us
-	}
 	slog.Info("clipboard sharing enabled")
 }
 
@@ -90,42 +111,115 @@ func (m *Manager) Stop() {
 func (m *Manager) HandlePacket(pkt *protocol.Packet) {
 	switch pkt.Type {
 	case protocol.ClipboardText, protocol.ClipboardImage:
+		m.clearPendingRemoteClipboard()
 		m.handleChunk(pkt)
 	case protocol.ClipboardDataEnd:
 		m.handleEnd(pkt)
 	case protocol.Clipboard:
-		slog.Debug("clipboard beat received from remote", "src", pkt.Src, "len", len(pkt.Raw))
-		// MWB is a pull model: the beat says "my clipboard changed". Pull it over
-		// the file-transfer channel — files are saved + put on our clipboard;
-		// text/image come in-band so the pull skips them. Skip if we just set the
-		// clipboard ourselves, to avoid a loop.
-		m.mu.Lock()
-		recentlySet := time.Since(m.justSet) < 3*time.Second
-		m.mu.Unlock()
-		if !recentlySet && m.key != "" {
-			go m.pullRemoteFile()
-		}
+		m.rememberRemoteClipboard(pkt)
 	case protocol.ClipboardAsk:
-		// The remote wants our clipboard. For a file, push it to the asker's
-		// file-transfer port (MWB's owner-pushes-on-ask model). Otherwise fall
-		// back to the in-band text path.
-		slog.Debug("clipboard ask received", "src", pkt.Src, "des", pkt.Des)
-		if pkt.Des != m.conn.MachineID {
-			break // ask addressed to a different machine
-		}
-		m.mu.Lock()
-		path := m.localFile
-		m.mu.Unlock()
-		if path != "" && m.key != "" && m.host != "" {
-			go m.pushFile(m.host, path)
-		} else {
-			go m.sendClipboard()
-		}
-	case protocol.ClipboardPush:
-		slog.Debug("clipboard push received", "len", len(pkt.Raw), "hex", hex.EncodeToString(pkt.Raw))
+		slog.Debug("clipboard ask received — sending current clipboard")
+		go m.sendClipboard()
 	default:
-		slog.Debug("unhandled clipboard packet", "type", pkt.Type, "len", len(pkt.Raw), "hex", hex.EncodeToString(pkt.Raw))
+		slog.Debug("unhandled clipboard packet", "type", pkt.Type)
 	}
+}
+
+// rememberRemoteClipboard records MWB's clipboard beat without pulling it yet.
+//
+// PowerToys sends a beat only when the clipboard content is not already sent
+// inline: usually a copied file or text/image larger than its inline threshold.
+// Official MWB does not answer here. It remembers the source for 30 seconds and
+// asks only when the cursor switches to the receiving machine.
+func (m *Manager) rememberRemoteClipboard(beat *protocol.Packet) {
+	remoteID := beat.Src
+	if remoteID == 0 && m.conn != nil {
+		remoteID = m.conn.RemoteID
+	}
+	if remoteID == 0 {
+		slog.Warn("clipboard beat has no resolvable source")
+		return
+	}
+
+	m.mu.Lock()
+	m.pendingPull = remoteID
+	m.pendingAt = time.Now()
+	m.mu.Unlock()
+	slog.Info("remote clipboard waiting for Linux activation", "remoteID", remoteID)
+}
+
+// HandleActivation pulls the pending remote clipboard when the cursor arrives
+// on Linux. This is the same trigger PowerToys uses for large clipboard data.
+func (m *Manager) HandleActivation() {
+	m.mu.Lock()
+	remoteID := m.pendingPull
+	pendingAt := m.pendingAt
+	m.pendingPull = 0
+	m.pendingAt = time.Time{}
+	m.mu.Unlock()
+
+	if remoteID == 0 {
+		return
+	}
+	if time.Since(pendingAt) > remoteClipboardTimeout {
+		slog.Debug("pending remote clipboard expired", "remoteID", remoteID)
+		return
+	}
+	if m.conn == nil {
+		slog.Warn("cannot request remote clipboard without a control connection")
+		return
+	}
+
+	ask := &protocol.Packet{
+		Type:       protocol.ClipboardAsk,
+		Src:        m.conn.MachineID,
+		Des:        remoteID,
+		PostAction: protocol.PostActionOther,
+	}
+	ask.SetMachineName(m.conn.LocalName)
+	if err := m.conn.SendPacket(ask); err != nil {
+		slog.Error("request remote clipboard failed", "remoteID", remoteID, "err", err)
+		return
+	}
+	slog.Info("requested remote clipboard over file channel", "remoteID", remoteID)
+}
+
+func (m *Manager) clearPendingRemoteClipboard() {
+	m.mu.Lock()
+	m.pendingPull = 0
+	m.pendingAt = time.Time{}
+	m.mu.Unlock()
+}
+
+// seedLocalClipboardHash records the current selection without sending it.
+// PowerToys reacts to clipboard-change events, not whatever happened to be on
+// a peer's clipboard when a TCP connection was established.
+func (m *Manager) seedLocalClipboardHash() {
+	var hash string
+	if m.OnFileCopy != nil {
+		if paths := m.getLocalFileClipboard(); len(paths) > 0 {
+			hash = "file:" + strings.Join(paths, "\x00")
+		}
+	}
+	if hash == "" {
+		if imgData := m.getLocalImageClipboard(); imgData != nil {
+			hash = fmt.Sprintf("img:%d", len(imgData))
+		}
+	}
+	if hash == "" {
+		if text := m.getLocalClipboard(); text != "" {
+			hash = fmt.Sprintf("%d:%s", len(text), text[:min(100, len(text))])
+		}
+	}
+
+	m.mu.Lock()
+	// Incoming clipboard data cannot normally race Start (the receive loop has
+	// not begun), but do not overwrite it if a caller uses Manager differently.
+	if m.lastHash == "" {
+		m.lastHash = hash
+	}
+	m.mu.Unlock()
+	slog.Debug("initial Linux clipboard baselined", "hasContent", hash != "")
 }
 
 // pollClipboard monitors the local clipboard for changes.
@@ -146,21 +240,24 @@ func (m *Manager) pollClipboard() {
 				continue
 			}
 
-			// Check for a file on the clipboard first — beat so peers can pull it
-			// over the file-transfer channel (file bytes don't go in-band).
-			if m.key != "" {
-				if path := m.getLocalClipboardFile(); path != "" {
-					hash := "file:" + path
+			// A copied file also offers text/plain holding its path, so files
+			// must be checked before text or the path gets sent as a string.
+			if m.OnFileCopy != nil {
+				if paths := m.getLocalFileClipboard(); len(paths) > 0 {
+					hash := "file:" + strings.Join(paths, "\x00")
 					m.mu.Lock()
 					changed := hash != m.lastHash
 					if changed {
 						m.lastHash = hash
-						m.localFile = path
 					}
 					m.mu.Unlock()
 					if changed {
-						slog.Info("file on clipboard, notifying remote", "path", path)
-						m.sendBeat()
+						slog.Info("file clipboard changed, sending to remote", "count", len(paths))
+						m.wg.Add(1)
+						go func(p []string) {
+							defer m.wg.Done()
+							m.OnFileCopy(p)
+						}(paths)
 					}
 					continue
 				}
@@ -222,44 +319,6 @@ func (m *Manager) pollClipboard() {
 			}(text)
 		}
 	}
-}
-
-// pullRemoteFile pulls the remote clipboard over the file-transfer channel and,
-// if it's a file, saves it and puts it on the local clipboard.
-func (m *Manager) pullRemoteFile() {
-	if m.host == "" {
-		return
-	}
-	path, err := pullFile(m.host, m.basePort, m.key, m.conn.MachineID, m.conn.LocalName, fileSaveDir())
-	if err != nil {
-		slog.Debug("clipboard file pull failed", "err", err)
-		return
-	}
-	if path == "" {
-		return // text/image — handled in-band
-	}
-	m.mu.Lock()
-	m.justSet = time.Now()
-	m.localFile = path
-	m.lastHash = "file:" + path // don't re-beat the file we just received
-	m.mu.Unlock()
-	m.setLocalFileClipboard(path)
-}
-
-// sendBeat notifies peers that our clipboard changed (pull model). Peers then
-// pull the data from our file-transfer server.
-func (m *Manager) sendBeat() {
-	pkt := &protocol.Packet{Type: protocol.Clipboard, Src: m.conn.MachineID, Des: protocol.IDAll}
-	pkt.SetMachineName(m.conn.LocalName)
-	if err := m.conn.SendPacket(pkt); err != nil {
-		slog.Debug("send clipboard beat failed", "err", err)
-	}
-}
-
-// fileSaveDir is where pulled files are written.
-func fileSaveDir() string {
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, "Downloads", "MouseWithoutBorders")
 }
 
 // sendClipboard sends the current clipboard to the remote.
@@ -363,11 +422,34 @@ func (m *Manager) handleEnd(pkt *protocol.Packet) {
 	if len(data) == 0 {
 		return
 	}
+	m.handleRemoteData(data, isImage)
+}
+
+// HandleFileChannelPayload applies oversized text/image content received over
+// the file channel. PowerToys uses the same compressed-text and raw-image
+// formats as the control channel; only the transport differs.
+func (m *Manager) HandleFileChannelPayload(name string, data []byte) {
+	lower := strings.ToLower(name)
+	switch {
+	case strings.HasPrefix(lower, "image"):
+		m.handleRemoteData(data, true)
+	case strings.HasPrefix(lower, "text"):
+		m.handleRemoteData(data, false)
+	default:
+		slog.Warn("unknown inline clipboard payload", "name", name, "bytes", len(data))
+	}
+}
+
+func (m *Manager) handleRemoteData(data []byte, isImage bool) {
 
 	if isImage {
 		// Try decompress first, fall back to raw data
 		decompressed, err := deflateDecompress(data)
 		if err != nil {
+			if errors.Is(err, errDecompressedTooLarge) {
+				slog.Warn("rejected oversized image clipboard", "err", err, "dataLen", len(data))
+				return
+			}
 			slog.Info("image clipboard not deflate-compressed, using raw data", "dataLen", len(data))
 			m.handleImageClipboard(data)
 		} else {
@@ -425,37 +507,33 @@ func (m *Manager) handleImageClipboard(data []byte) {
 		}
 	}
 
-	// Write to temp file
-	ext := ".bmp"
-	if mimeType == "image/png" {
-		ext = ".png"
+	// Feed image bytes on stdin rather than via a temporary file: a predictable
+	// /tmp path invites symlink and local clipboard-disclosure attacks.
+	// wl-copy on Wayland (xclip would set a stale XWayland selection), xclip on X11.
+	setImage := func(mime string) error {
+		var args []string
+		if onWayland() {
+			args = []string{"wl-copy", "--type", mime}
+		} else {
+			args = []string{"xclip", "-selection", "clipboard", "-t", mime, "-i"}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), execTimeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+		if !onWayland() {
+			cmd.Env = append(os.Environ(), "DISPLAY="+m.display)
+		}
+		cmd.Stdin = bytes.NewReader(imgData)
+		return cmd.Run()
 	}
-	tmpFile := "/tmp/mwb-clipboard-image" + ext
-	if err := os.WriteFile(tmpFile, imgData, 0644); err != nil {
-		slog.Error("write clipboard image failed", "err", err)
-		return
-	}
-
-	// Set image clipboard: wl-copy on Wayland, xclip on X11.
-	var setCmd []string
-	if onWayland() {
-		setCmd = []string{"wl-copy", "--type", mimeType}
-	} else {
-		setCmd = []string{"xclip", "-selection", "clipboard", "-t", mimeType, "-i", tmpFile}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), execTimeout)
-	cmd := exec.CommandContext(ctx, setCmd[0], setCmd[1:]...)
-	if onWayland() {
-		f, _ := os.Open(tmpFile)
-		defer f.Close() //nolint:errcheck
-		cmd.Stdin = f
-	} else {
-		cmd.Env = append(os.Environ(), "DISPLAY="+m.display)
-	}
-	err := cmd.Run()
-	cancel()
+	err := setImage(mimeType)
 	if err != nil {
 		slog.Error("set image clipboard failed", "err", err, "mime", mimeType, "wayland", onWayland())
+		if mimeType != "image/png" {
+			if err2 := setImage("image/png"); err2 != nil {
+				slog.Error("set image clipboard fallback also failed", "err", err2)
+			}
+		}
 		return
 	}
 
@@ -733,11 +811,24 @@ func deflateCompress(data []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// deflateDecompress decompresses Deflate data.
+// deflateDecompress decompresses Deflate data, refusing output larger than
+// maxDecompressedSize to guard against decompression bombs.
 func deflateDecompress(data []byte) ([]byte, error) {
+	return deflateDecompressLimit(data, maxDecompressedSize)
+}
+
+func deflateDecompressLimit(data []byte, limit int64) ([]byte, error) {
 	r := flate.NewReader(bytes.NewReader(data))
 	defer r.Close() //nolint:errcheck
-	return io.ReadAll(r)
+	// Read one byte past the limit so we can detect an over-limit stream.
+	out, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(out)) > limit {
+		return nil, fmt.Errorf("%w: %d bytes", errDecompressedTooLarge, limit)
+	}
+	return out, nil
 }
 
 func min(a, b int) int {
@@ -745,4 +836,18 @@ func min(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// onWayland reports whether to use wl-clipboard instead of xclip.
+func onWayland() bool { return os.Getenv("WAYLAND_DISPLAY") != "" }
+
+// runClip runs a clipboard tool with the timeout, targeting X11 only off Wayland.
+func (m *Manager) runClip(args []string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), execTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	if !onWayland() {
+		cmd.Env = append(os.Environ(), "DISPLAY="+m.display)
+	}
+	return cmd.Output()
 }

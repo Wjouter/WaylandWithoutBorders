@@ -6,6 +6,178 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-09-15
+
+### Compatibility
+- Support PowerToys 0.101 and newer stream encryption. For PowerToys 0.100.2
+  or older, set `legacy_crypto = true` in `config.toml` before upgrading.
+  Existing security keys remain valid.
+
+### Fixed
+- Reduce cursor entry offsets to 50px local and 8% remote, align the
+  initial Windows landing with subsequent motion, and preserve the tracked
+  crossing height. Recenter before releasing input; keep inward-motion gates.
+- Recognize split-interface mouse movement nodes for input isolation.
+- Restore local input when a grabbed absolute pointer emits unsupported motion.
+  This is a recovery path, not touchpad forwarding support.
+- Format IPv6 peer addresses correctly for control and file connections.
+- Reject elevated `update --restart` with instructions for restarting from the
+  desktop user's session.
+
+## [0.6.2] - 2026-08-03
+
+### Added
+- `mwb update --restart` restarts an active user service after a successful
+  install.
+
+### Changed
+- Cursor edge polling now uses one persistent X11 connection instead of
+  spawning `xdotool getmouselocation` every 10 ms. `xdotool` remains only for
+  the infrequent cursor recenter operation.
+- `mwb update` creates a versioned hard-link backup beside the running binary
+  before replacement and refuses to replace an unversioned source build unless
+  `--force` is explicit.
+- Public documentation is reduced to current architecture and file-transfer
+  guides; stale implementation plans and unused media are removed.
+
+### Fixed
+- Known PowerToys zero-byte file-transfer error headers are rejected before any
+  staged file or clipboard entry is created. Legitimate empty files
+  remain supported, and rejected transfers cannot be copied back to Windows as
+  fake files.
+
+## [0.6.1] - 2026-08-01
+
+### Fixed
+- **File copy uses the clipboard port.** MWB runs two listeners —
+  `skMessageServer` on `TcpPort + 1` and `skClipboardServer` on `TcpPort` — and
+  only the second routes a connection into `ShakeHand` and the file receiver.
+  0.6.0 assumed a single port for both, so outbound copies were written to the
+  control server, which answered with a control `Handshake` and never read
+  them, and inbound copies were never offered at all because MWB dials the
+  clipboard port that nothing was listening on. Both ports are open on a
+  Windows peer, so the dial always succeeded and every failure was silent.
+  A live PowerToys peer now accepts the corrected channel before bytes are sent.
+- **Both halves of the file channel handshake are exchanged.** `ShakeHand`
+  writes its own 64-byte header and reads the peer's, in both roles. This side
+  did neither, so a pushing Windows client blocked in `ReadEx` until its 30s
+  receive timeout and then reported the channel as rejected. These headers are
+  raw `DATA` structs, not normal control packets: stamping one changes the
+  32-bit package type and makes PowerToys reject it. Outbound sends now require
+  a valid raw reply, so a rejected channel can no longer be logged as a
+  successful file send.
+- `UnmarshalPacket` could not decode the machine name on a file channel header:
+  it skipped bytes 32-63 whenever `ClipboardData` was set, which is always for a
+  clipboard type. MWB matches that name in
+  `ResolveID(name) == package.Src` before accepting the channel.
+- **Linux to Windows file copy now runs.** 0.6.0 shipped every part of the
+  sending half — `text/uri-list` clipboard detection, `DialFile`, the
+  block-aligned writer — but nothing ever assigned `Manager.OnFileCopy`, so the
+  callback stayed nil and the branch was unreachable. Copying a file on Linux
+  sent its name as text instead, which is the exact behaviour that detection
+  exists to prevent. Files are staged on the Windows clipboard so they can be
+  pasted into any chosen File Explorer folder.
+- **Windows to Linux now follows PowerToys' deferred clipboard flow.** PowerToys
+  does not push a file when it is copied; it broadcasts `Clipboard`, remembers
+  it for 30 seconds, and retrieves it only when the cursor switches onto the
+  receiving machine. Linux now does the same before sending `ClipboardAsk`.
+  The received file backs a native `x-special/gnome-copied-files` or generic
+  `text/uri-list` selection in private `$XDG_CACHE_HOME/mwb/clipboard` storage,
+  so copying on Windows does not spam a visible Linux folder; the chosen
+  destination is created only on Ctrl+V. Only the newest staged selection is
+  retained. The reply header also reuses the active control connection's
+  machine ID, which PowerToys requires when it checks
+  `ResolveID(name) == Src`.
+- Linux activation can arrive as either `MachineSwitched` or `NextMachine`,
+  depending on connection direction and screen topology. Both now trigger a
+  pending Windows clipboard pull. The bidirectional capturer's local
+  virtual-edge return is a third activation path with no inbound packet; it now
+  triggers the same callback. Reconnecting also baselines the existing Linux
+  selection instead of transmitting that stale file back to Windows.
+
+### Added
+- Outbound copies are validated before the connection is opened. Copying a
+  folder is common, and it no longer costs the peer a file channel that it only
+  ever sees opened and abandoned.
+- A 60s idle write deadline bounds an outbound transfer whose peer stops
+  reading. Total elapsed time is deliberately not capped, because a large file
+  over a slow link is legitimate; what is capped is time without progress. The
+  sending goroutine is tracked by the clipboard manager's WaitGroup and the
+  reconnect loop waits on that, so a wedged peer would otherwise stall
+  reconnection for as long as TCP took to give up.
+
+## [0.6.0] - 2026-07-31
+
+### Added
+- **File copy between machines, both directions.** Copy a file on Windows and it
+  lands in `~/Downloads/mwb`; copy one on Linux and it goes to the peer. File
+  bytes do not travel over the control packet stream: MWB opens a second
+  connection on the base/clipboard port, and packet types 70/71/72/75 only
+  coordinate the Windows drag-and-drop UI. Matches MWB's own scope, so single
+  files only, no folders, with a 100 MB default cap taken from
+  `MAX_CLIPBOARD_FILE_SIZE_CAN_BE_SENT`. Configurable via `file_transfer`,
+  `file_dir` and `max_file_size`. The wire format and the receive-side safety
+  controls are documented in `docs/file-transfer.md`.
+- `mwb update` downloads and installs the latest GitHub release, verifying it
+  against the SHA-256 in that release's `checksums.txt` and replacing the binary
+  atomically. `--check` reports availability without installing; `--force`
+  reinstalls. Refuses to overwrite a dpkg-managed install, and explains the
+  `sudo` requirement instead of failing with a bare permission error.
+- `mwb version` prints the installed version. The release pipeline already
+  passed `-X main.version`, but no such variable existed, so the flag was
+  silently doing nothing and every build was unversioned.
+
+### Changed
+- **Device isolation now uses `EVIOCGRAB` instead of `xinput disable`.** The
+  grab is owned by the file descriptor, so the kernel restores local input when
+  mwb's descriptors close — including on crash, `SIGKILL` and OOM. Previously,
+  suppression was global X11 state that outlived the process: if `xinput enable`
+  never ran (the remote never handed the cursor back, or mwb was killed), the
+  machine was left with no mouse and no keyboard, and nothing would restore
+  them. Recovering meant replugging hardware, which could crash Xorg and drop
+  the whole desktop session.
+- Devices are now classified by capability, mirroring udev's `input_id`, instead
+  of matching `razer|wooting` in the device name. Laptop touchpads, touchscreens
+  and graphics tablets are now isolated correctly; power and sleep buttons, lid
+  switches and audio-jack detection are deliberately left alone.
+- Isolation is now a single ioctl per device rather than one `xinput`
+  subprocess per device, which removes the ~1-2s compositor stall on return that
+  was previously documented as a known limitation.
+- `xinput` is no longer a runtime dependency.
+
+### Fixed
+- Inbound connections from the configured peer were rejected whenever it
+  connected from an address other than the one in `host`. A dual-stack Windows
+  peer opens the connection from an IPv6 link-local address, which no lookup of
+  its IPv4 can ever return, so every attempt was refused and the link flapped
+  (5 reconnects in 20 minutes on a normal session). The allowlist now refuses
+  globally routable sources — the internet still cannot reach the handshake —
+  and permits local-network sources to attempt it. The shared key remains the
+  authentication control; this widens who may attempt authentication, never who
+  passes it.
+- Isolation direction is now derived from cursor ownership inside a dedicated
+  mutex instead of being stated by each caller. Outbound switches run on
+  `pollCursorEdge` and returns run on the network handler, so a release
+  belonging to a finished switch-back could land after the grab for the next
+  switch-out and leave local input live while the cursor was on the remote
+  machine — a window of dual-cursor movement, observed live as
+  `grabbed … count=11 of=12` immediately followed by `released … count=12`.
+  Devices already in the target state are also skipped, since re-grabbing a
+  device this process already holds returns `EBUSY` and undercounted the result.
+- `Stop()` could hang forever in `wg.Wait()`. Input devices were opened blocking,
+  so their fds were not registered with Go's poller and `Close()` did not
+  interrupt a parked `read(2)`; a monitor goroutine for a silent device (power
+  button, audio-jack detect) never returned. Devices are now opened `O_NONBLOCK`.
+- The tracked device set was captured once at startup, so devices that appeared
+  later — wireless receivers re-enumerating on wake, a mouse plugged in
+  mid-session — were never isolated and leaked motion to the local display.
+  `grabInput()` now refreshes the set first, and devices that disappear are
+  dropped.
+- mwb's own `mwb-mouse` / `mwb-keyboard` uinput devices are never grabbed.
+  Grabbing them would swallow the events mwb injects, silently breaking remote
+  typing and clicking. Virtual devices belonging to other tools are skipped for
+  the same reason.
+
 ## [0.5.1] - 2026-07-02
 
 ### Changed
@@ -101,7 +273,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   mutex invariants, edge gate logic, and floating slave filtering.
 - PR template (`.github/PULL_REQUEST_TEMPLATE.md`) with build, race, lint, and
   xinput safety checklists.
-- `docs/ARCHITECTURE.md`: documented 5 critical invariants with code examples
+- `docs/architecture.md`: documented 5 critical invariants with code examples
   and test references to prevent recurrence of known bug classes.
 
 ### Fixed
@@ -153,7 +325,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `xinput` subprocess call.
 
 ### Documentation
-- `docs/ARCHITECTURE.md`: replaced ASCII diagrams with Mermaid (component flow,
+- `docs/architecture.md`: replaced ASCII diagrams with Mermaid (component flow,
   connection lifecycle, cursor switching) matching the README theme. Corrected
   stale values to match the code: edge poll 10ms (was 50ms), switch grace 100ms
   (was 500ms), `canSwitch`/`canReturn` gates instead of the old 2s/3s cooldowns,
@@ -241,7 +413,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `scripts/install.sh` one-command installer.
 - GitHub Actions CI/CD: automated test, lint, and `.deb` release pipeline.
 
-[Unreleased]: https://github.com/lucky-verma/mwb-linux/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/lucky-verma/mwb-linux/compare/v0.6.3...HEAD
+[0.6.3]: https://github.com/lucky-verma/mwb-linux/compare/v0.6.2...v0.6.3
+[0.6.2]: https://github.com/lucky-verma/mwb-linux/compare/v0.6.1...v0.6.2
+[0.6.1]: https://github.com/lucky-verma/mwb-linux/compare/v0.6.0...v0.6.1
+[0.6.0]: https://github.com/lucky-verma/mwb-linux/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/lucky-verma/mwb-linux/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/lucky-verma/mwb-linux/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/lucky-verma/mwb-linux/compare/v0.4.0...v0.4.1

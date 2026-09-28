@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 
@@ -30,6 +31,26 @@ type Config struct {
 	// Bidirectional enables this machine to also control the remote host.
 	// Equivalent to the -bidi flag; the flag OR-s with this so either turns it on.
 	Bidirectional bool `toml:"bidirectional"`
+
+	// FileTransfer controls the MWB file copy channel. nil = enabled.
+	FileTransfer *bool `toml:"file_transfer"`
+
+	// LegacyCrypto selects the stream encryption PowerToys used before 0.101: a
+	// PBKDF2 salt and AES IV both fixed at build time, at 50,000 iterations.
+	// Current PowerToys sends a random salt and IV in the clear ahead of the
+	// ciphertext and derives at 100,000 iterations. nil = current scheme; set
+	// this only when the Windows peer is pinned to an older PowerToys.
+	LegacyCrypto *bool `toml:"legacy_crypto"`
+
+	// FileDir is retained only so older configs continue to decode. Clipboard
+	// files now use private cache staging and appear in a chosen folder on paste;
+	// writing every copied file into a visible directory was incorrect MWB UX.
+	// Deprecated: ignored.
+	FileDir string `toml:"file_dir"`
+
+	// MaxFileSize caps a single transfer in bytes. 0 = MWB's own 100 MB limit,
+	// which a stock Windows peer neither exceeds nor accepts.
+	MaxFileSize int64 `toml:"max_file_size"`
 
 	// KeyboardLayout controls inbound Windows->Linux keyboard mapping. "auto"
 	// detects the local Linux layout when possible; unsupported layouts fall back
@@ -83,6 +104,19 @@ func Load(path string) (*Config, error) {
 	if cfg.Edge == "" {
 		cfg.Edge = "left"
 	}
+
+	// The config holds the plaintext security key — the only secret protecting
+	// input injection. Tighten permissions to owner-only (0600) so other local
+	// accounts can't read it. This self-heals older installs whose file was
+	// created world-readable (0644) without requiring a manual chmod.
+	if err := secureConfigPermissions(path); err != nil {
+		slog.Warn("could not tighten config file permissions", "path", path, "err", err)
+	}
+	if len(cfg.Key) < 12 {
+		slog.Warn("security key is short; use a long, random key — it is the only secret protecting keyboard/mouse injection",
+			"length", len(cfg.Key))
+	}
+
 	return &cfg, nil
 }
 
@@ -92,7 +126,7 @@ func Save(path string, cfg *Config) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("create config dir: %w", err)
 	}
-	f, err := os.Create(path)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) // holds the security key
 	if err != nil {
 		return fmt.Errorf("create config: %w", err)
 	}
@@ -125,12 +159,65 @@ func (c *Config) EnabledEdges() []string {
 	return out
 }
 
+// secureConfigPermissions restricts the config file to 0600 (owner read/write)
+// if it is currently group- or world-accessible.
+func secureConfigPermissions(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode().Perm()&0o077 == 0 {
+		return nil // already 0600 or tighter
+	}
+	return os.Chmod(path, 0o600)
+}
+
 func (c *Config) MessagePort() int {
 	return c.Port + 1
+}
+
+// ClipboardPort is where file and clipboard channels are opened. MWB runs two
+// listeners and they are not the same one:
+//
+//	skMessageServer   = new TcpServer(TcpPort + 1, TCPServerThread);
+//	skClipboardServer = new TcpServer(TcpPort,     AcceptConnectionAndSendClipboardData);
+//
+// Control is TcpPort+1, which MessagePort returns. Clipboard is the base port,
+// and ConnectToRemoteClipboardSocket dials it. Sending a file channel to the
+// control port instead reaches TCPServerThread, which answers with a control
+// Handshake and never routes the connection to the file receiver.
+func (c *Config) ClipboardPort() int {
+	return c.Port
 }
 
 // ClipboardEnabled reports whether clipboard sharing should run. An absent
 // clipboard key keeps it enabled, preserving the prior default behavior.
 func (c *Config) ClipboardEnabled() bool {
 	return c.Clipboard == nil || *c.Clipboard
+}
+
+// FileTransferEnabled reports whether the file copy channel should run.
+// An absent setting is treated as enabled, matching clipboard.
+func (c *Config) FileTransferEnabled() bool {
+	return c.FileTransfer == nil || *c.FileTransfer
+}
+
+// LegacyCryptoEnabled reports whether to speak the pre-0.101 PowerToys stream
+// encryption. An absent setting means the current scheme, which is what a
+// stock, up-to-date Windows peer speaks.
+func (c *Config) LegacyCryptoEnabled() bool {
+	return c.LegacyCrypto != nil && *c.LegacyCrypto
+}
+
+// FileDirectory resolves the legacy direct-download directory.
+// Deprecated: clipboard file transfers no longer use this path.
+func (c *Config) FileDirectory() string {
+	if c.FileDir != "" {
+		return os.ExpandEnv(c.FileDir)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return filepath.Join(os.TempDir(), "mwb")
+	}
+	return filepath.Join(home, "Downloads", "mwb")
 }
