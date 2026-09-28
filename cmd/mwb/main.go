@@ -4,6 +4,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -246,6 +247,24 @@ func main() {
 						if err := sender.Send(paths); err != nil {
 							slog.Error("outbound file copy failed", "err", err)
 						}
+					}
+				}
+				if cfg.FileTransferEnabled() {
+					// Windows -> Linux: dial its clipboard port to pull the file,
+					// as MWB's own GetRemoteClipboard does, instead of waiting for
+					// it to connect back (it never does when it cannot route to us).
+					puller := network.FilePuller{
+						Addr:        net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.ClipboardPort())),
+						SecurityKey: cfg.Key,
+						MachineName: cfg.Name,
+						MachineID:   conn.MachineID,
+						DialTimeout: fileDialTimeout,
+					}
+					clipMgr.OnFilePull = func() error {
+						return puller.Pull(func(r io.Reader) error {
+							_, err := clipMgr.HandleFileChannel(r, cfg.MaxFileSize)
+							return err
+						})
 					}
 				}
 				handler.Clipboard = clipMgr

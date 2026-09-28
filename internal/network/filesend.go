@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/lucky-verma/mwb-linux/internal/filetransfer"
+	"github.com/lucky-verma/mwb-linux/internal/protocol"
 )
 
 // fileWriteIdleTimeout bounds a single write to the file channel.
@@ -81,4 +82,34 @@ func (fs FileSender) Send(paths []string) error {
 
 	w := &idleWriter{conn: conn.raw, w: conn.enc, timeout: fileWriteIdleTimeout}
 	return filetransfer.Send(w, path, fs.MaxSize)
+}
+
+// filePullTimeout bounds a whole pull. Unlike a push there is no per-write
+// hook to refresh, and a peer that stops sending must not wedge the caller.
+const filePullTimeout = 5 * time.Minute
+
+// FilePuller retrieves the peer's pending clipboard by dialing its clipboard
+// port with a Clipboard header, which is what MWB's own GetRemoteClipboard does.
+// The alternative, sending ClipboardAsk and waiting for the peer to connect
+// back, only works if the peer can find a route to us; dialing out always can.
+type FilePuller struct {
+	Addr        string // peer host:clipboard-port
+	SecurityKey string
+	MachineName string
+	MachineID   uint32 // the control connection's ID, echoed in the channel header
+	DialTimeout time.Duration
+}
+
+// Pull dials the peer and hands the decrypted stream to recv, which must read
+// one clipboard payload (see filetransfer.Receive).
+func (fp FilePuller) Pull(recv func(io.Reader) error) error {
+	conn, err := dialFileChannel(fp.Addr, fp.SecurityKey, fp.MachineName, fp.MachineID, fp.DialTimeout, protocol.Clipboard)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.raw.Close() }()
+	if err := conn.raw.SetDeadline(time.Now().Add(filePullTimeout)); err != nil {
+		return fmt.Errorf("set file pull deadline: %w", err)
+	}
+	return recv(conn.Reader())
 }

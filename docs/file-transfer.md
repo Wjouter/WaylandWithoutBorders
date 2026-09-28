@@ -32,8 +32,11 @@ on the Windows clipboard so the user can paste it into a chosen folder.
 ### Windows to Linux
 
 PowerToys first broadcasts a clipboard notification. When control moves to
-Linux, MWB Linux asks for the pending clipboard item and PowerToys connects back
-with the file.
+Linux, MWB Linux dials PowerToys' clipboard port with a `Clipboard` (pull)
+header and receives the pending item, as MWB's own `GetRemoteClipboard` does.
+Dialing out works whenever Linux can reach Windows. Only if that fails does it
+fall back to sending `ClipboardAsk` and waiting for PowerToys to connect back,
+which needs Windows to have a route to Linux and never arrives otherwise.
 
 The received file is kept in private cache storage and published as a Linux
 file clipboard selection. Copying alone does not create a visible file; the

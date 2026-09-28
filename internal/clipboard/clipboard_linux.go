@@ -54,6 +54,11 @@ type Manager struct {
 	// transfer belongs to the file channel; nil disables file sending.
 	OnFileCopy func(paths []string)
 
+	// OnFilePull dials the peer and receives its pending clipboard over a file
+	// channel. When set, HandleActivation tries it before falling back to asking
+	// the peer to connect back; nil keeps the ask-only behavior.
+	OnFilePull func() error
+
 	conn        *network.Conn
 	display     string
 	lastHash    string     // hash of last clipboard content we sent
@@ -165,6 +170,26 @@ func (m *Manager) HandleActivation() {
 		slog.Debug("pending remote clipboard expired", "remoteID", remoteID)
 		return
 	}
+	if m.OnFilePull != nil {
+		// Dial out rather than wait: the peer's connect-back needs a route to us
+		// that it may not have, and nothing arrives if it fails.
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			err := m.OnFilePull()
+			if err == nil {
+				return
+			}
+			slog.Warn("pulling remote clipboard failed, asking the peer to connect back", "remoteID", remoteID, "err", err)
+			m.askRemoteClipboard(remoteID)
+		}()
+		return
+	}
+	m.askRemoteClipboard(remoteID)
+}
+
+// askRemoteClipboard asks the peer to open a file channel back to us.
+func (m *Manager) askRemoteClipboard(remoteID uint32) {
 	if m.conn == nil {
 		slog.Warn("cannot request remote clipboard without a control connection")
 		return

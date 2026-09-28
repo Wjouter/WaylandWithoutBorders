@@ -189,3 +189,58 @@ func TestHandleChunk_TracksImageStreams(t *testing.T) {
 		t.Error("image stream not tagged; the payload would be treated as text")
 	}
 }
+
+// With a puller configured the file is fetched by dialing out. The peer is only
+// asked to connect back if that fails, so a working pull sends no ClipboardAsk.
+func TestHandleActivation_PullsBeforeAsking(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		pullErr error
+		wantAsk bool
+	}{
+		{"pull succeeds", nil, false},
+		{"pull fails", errors.New("dial refused"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := controlPair(t)
+			m := NewManager(client, "")
+			pulled := make(chan struct{}, 1)
+			m.OnFilePull = func() error { pulled <- struct{}{}; return tc.pullErr }
+
+			m.HandlePacket(&protocol.Packet{Type: protocol.Clipboard, Src: client.RemoteID})
+			m.HandleActivation()
+			select {
+			case <-pulled:
+			case <-time.After(5 * time.Second):
+				t.Fatal("OnFilePull was not called on activation")
+			}
+			m.wg.Wait()
+
+			gotAsk := make(chan bool, 1)
+			go func() {
+				for range 32 {
+					pkt, err := server.RecvPacket()
+					if err != nil {
+						gotAsk <- false
+						return
+					}
+					if pkt.Type == protocol.ClipboardAsk {
+						gotAsk <- true
+						return
+					}
+				}
+				gotAsk <- false
+			}()
+			select {
+			case got := <-gotAsk:
+				if got != tc.wantAsk {
+					t.Errorf("ClipboardAsk sent = %v, want %v", got, tc.wantAsk)
+				}
+			case <-time.After(2 * time.Second):
+				if tc.wantAsk {
+					t.Error("expected a ClipboardAsk fallback, none arrived")
+				}
+			}
+		})
+	}
+}

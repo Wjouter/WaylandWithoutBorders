@@ -445,3 +445,44 @@ func TestIdleWriter_BoundsAStalledPeer(t *testing.T) {
 		t.Errorf("write took %v to give up; the deadline is not being applied", elapsed)
 	}
 }
+
+// A pull must announce Clipboard (we read, the peer writes) and then receive the
+// peer's file over the same channel, as MWB's GetRemoteClipboard does.
+func TestFilePuller_PullsAPeersFile(t *testing.T) {
+	port := freePort(t)
+	src := writeTemp(t, "served.bin", []byte("from the peer"))
+	gotPush := make(chan bool, 1)
+
+	stop := make(chan struct{})
+	onFile := func(c *Conn, push bool) {
+		gotPush <- push
+		if err := filetransfer.Send(c.enc, src, filetransfer.DefaultMaxSize); err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	}
+	if err := ListenFileChannel(port, testKey, "listener", "127.0.0.1", staticMachineID(77), onFile, stop); err != nil {
+		t.Fatal(err)
+	}
+	defer close(stop)
+	time.Sleep(200 * time.Millisecond)
+
+	dir := t.TempDir()
+	puller := FilePuller{
+		Addr: fmt.Sprintf("127.0.0.1:%d", port), SecurityKey: testKey,
+		MachineName: "puller", MachineID: 42, DialTimeout: 5 * time.Second,
+	}
+	var res *filetransfer.Result
+	err := puller.Pull(func(r io.Reader) (err error) {
+		res, err = filetransfer.Receive(r, dir, filetransfer.DefaultMaxSize)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+	if push := <-gotPush; push {
+		t.Error("pull announced ClipboardPush; the peer would wait to read instead of send")
+	}
+	if got, _ := os.ReadFile(res.Path); string(got) != "from the peer" {
+		t.Errorf("pulled content = %q", got)
+	}
+}

@@ -794,6 +794,12 @@ func (c *Conn) Close() error {
 // The returned Conn is positioned for the caller to write the file header and
 // body; the caller owns closing it.
 func DialFile(addr, securityKey, machineName string, machineID uint32, timeout time.Duration) (*Conn, error) {
+	return dialFileChannel(addr, securityKey, machineName, machineID, timeout, protocol.ClipboardPush)
+}
+
+// dialFileChannel opens a clipboard channel announcing kind: ClipboardPush when
+// we will send, Clipboard when we are pulling the peer's clipboard.
+func dialFileChannel(addr, securityKey, machineName string, machineID uint32, timeout time.Duration, kind protocol.PackageType) (*Conn, error) {
 	raw, err := net.DialTimeout("tcp", addr, timeout)
 	if err != nil {
 		return nil, fmt.Errorf("dial file channel: %w", err)
@@ -806,12 +812,15 @@ func DialFile(addr, securityKey, machineName string, machineID uint32, timeout t
 	}
 
 	hdr := &protocol.Packet{
-		Type: protocol.ClipboardPush,
+		Type: kind,
 		Src:  machineID,
 		// "Other" stages the received file in MWB's private directory and places
 		// it on the Windows clipboard. The user can then paste it into any File
 		// Explorer folder, which is the normal MWB copy/paste workflow.
 		PostAction: protocol.PostActionOther,
+	}
+	if kind == protocol.Clipboard {
+		hdr.Des = protocol.IDAll // as MWB's own GetRemoteClipboard does
 	}
 	hdr.SetMachineName(machineName)
 	if err := c.sendChannelHeader(hdr); err != nil {
