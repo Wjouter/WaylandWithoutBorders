@@ -43,7 +43,7 @@ No extra software needed on Windows beyond PowerToys, which bundles Mouse Withou
 ## Features
 
 - **Bidirectional mouse sharing** — Control both machines from either keyboard/mouse
-- **Native Wayland support** — Bidirectional input via the InputCapture portal + libei (no `xdotool`/`xinput`, no root); X11 still supported
+- **Native Wayland support** — Bidirectional input via the InputCapture portal + libei (no `xdotool`, no root); X11 still supported
 - **Switch from any edge** — Cross left/right/top/bottom; choose which edges, or require a held modifier (Shift/Ctrl/Alt) — PowerToys-style "Easy Mouse"
 - **Configuration GUI** — `mwb gui` opens a local web UI to edit settings and control the service
 - **Clipboard & file sync** — Copy text, images, **or files** on one machine and paste on the other
@@ -117,9 +117,9 @@ machine.
 
 | Distro | Command |
 |--------|---------|
-| Arch / CachyOS | `sudo pacman -S go xdotool xorg-xinput xclip` |
-| Debian / Ubuntu | `sudo apt install golang xdotool xinput xclip x11-xserver-utils` |
-| Fedora | `sudo dnf install golang xdotool xinput xclip` |
+| Arch / CachyOS | `sudo pacman -S go xdotool xclip` |
+| Debian / Ubuntu | `sudo apt install golang xdotool xclip x11-xserver-utils` |
+| Fedora | `sudo dnf install golang xdotool xclip` |
 
 You need **Go 1.25+**. On Wayland, `libei`/`libei-dev` is a *build* dependency
 (cgo); `wl-clipboard` is a *runtime* dependency for file/clipboard sharing.
@@ -257,9 +257,9 @@ the GUI to apply them. The server binds to localhost only.
 
 Copying a **file** on one machine and pasting it on the other works in both
 directions (text and images too). Files transfer over MWB's separate clipboard
-channel (the base port, `15100`); received files are saved to
-`~/Downloads/MouseWithoutBorders/` and placed on the local clipboard so you can
-paste them in your file manager. Requires `wl-clipboard` on Wayland (`wl-copy`/
+channel (the base port, `15100`); a received file is staged in
+private cache storage and placed on the local clipboard, so it only appears in
+the folder where you paste it in your file manager. Requires `wl-clipboard` on Wayland (`wl-copy`/
 `wl-paste`) or `xclip` on X11. Single files only (zip a folder first); 100 MB cap.
 
 ## How It Works

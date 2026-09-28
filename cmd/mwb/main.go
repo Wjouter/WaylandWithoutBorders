@@ -2,7 +2,6 @@
 package main
 
 import (
-	"context"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -21,7 +20,6 @@ import (
 	"github.com/lucky-verma/mwb-linux/internal/filetransfer"
 	"github.com/lucky-verma/mwb-linux/internal/input"
 	"github.com/lucky-verma/mwb-linux/internal/network"
-	"github.com/lucky-verma/mwb-linux/internal/selfupdate"
 )
 
 // version is stamped at release time via -ldflags "-X main.version=...".
@@ -46,26 +44,10 @@ func runSubcommand() bool {
 		return true
 
 	case "update":
-		fs := flag.NewFlagSet("update", flag.ExitOnError)
-		checkOnly := fs.Bool("check", false, "report whether an update exists without installing it")
-		force := fs.Bool("force", false, "reinstall even when already up to date")
-		restart := fs.Bool("restart", false, "restart the running systemd user service after installing")
-		_ = fs.Parse(os.Args[2:])
-
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-
-		err := selfupdate.Run(ctx, selfupdate.Options{
-			CurrentVersion: version,
-			CheckOnly:      *checkOnly,
-			Force:          *force,
-			Restart:        *restart,
-		})
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "update failed:", err)
-			os.Exit(1)
-		}
-		return true
+		// selfupdate installs upstream's prebuilt default (X11-only) release, which
+		// would silently replace a Wayland build. This fork ships no releases.
+		fmt.Fprintln(os.Stderr, "mwb update is disabled in this fork; rebuild from source: git pull && make install-wayland")
+		os.Exit(1)
 	}
 	return false
 }
