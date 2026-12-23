@@ -3,149 +3,114 @@ package protocol
 
 import (
 	"bytes"
+	"errors"
 	"io"
+	"net"
 	"testing"
 )
 
-func TestEncryptDecryptRoundTrip(t *testing.T) {
-	key := DeriveKey("TestSecurityKey!!")
-	iv := FixedIV()
+const testKey = "TestSecurityKey!!"
 
-	plaintext := []byte("Hello, Mouse Without Borders!!!!") // exactly 32 bytes
-	if len(plaintext) != 32 {
-		t.Fatalf("plaintext len = %d, want 32", len(plaintext))
-	}
-
-	// Encrypt
-	var cipherBuf bytes.Buffer
-	enc, err := NewEncryptWriter(&cipherBuf, key, iv)
+// open connects a client and a server stream over loopback TCP. net.Pipe would
+// deadlock: both ends write their hello before reading.
+func open(t *testing.T, clientKey, serverKey string, serverChannel Channel) (client, server *Stream, clientConn net.Conn, clientErr, serverErr error) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := enc.Write(plaintext); err != nil {
-		t.Fatal(err)
-	}
+	defer ln.Close() //nolint:errcheck
 
-	// Ciphertext should not equal plaintext
-	cipher := cipherBuf.Bytes()
-	if bytes.Equal(cipher, plaintext) {
-		t.Error("ciphertext should differ from plaintext")
-	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := ln.Accept()
+		if err != nil {
+			serverErr = err
+			return
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		if server, serverErr = OpenStream(conn, serverKey, false, serverChannel); serverErr != nil {
+			_ = conn.Close()
+		}
+	}()
 
-	// Decrypt
-	dec, err := NewDecryptReader(bytes.NewReader(cipher), key, iv)
+	clientConn, err = net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := make([]byte, len(plaintext))
-	if _, err := io.ReadFull(dec, result); err != nil {
-		t.Fatal(err)
+	t.Cleanup(func() { _ = clientConn.Close() })
+	if client, clientErr = OpenStream(clientConn, clientKey, true, MessageChannel); clientErr != nil {
+		_ = clientConn.Close()
 	}
-	if !bytes.Equal(result, plaintext) {
-		t.Errorf("decrypted = %q, want %q", result, plaintext)
+	<-done
+	return
+}
+
+func TestStreamRoundTripAndEnd(t *testing.T) {
+	client, server, _, cerr, serr := open(t, testKey, testKey, MessageChannel)
+	if cerr != nil || serr != nil {
+		t.Fatal(cerr, serr)
+	}
+
+	// Both directions, the first spanning several records.
+	for i, pair := range [][2]*Stream{{client, server}, {server, client}} {
+		want := bytes.Repeat([]byte{byte(i + 1)}, 3*MaxRecordPayload+7)
+		sent := make(chan struct{})
+		go func() {
+			defer close(sent)
+			_, _ = pair[0].Write(want)
+			_ = pair[0].CloseWrite()
+		}()
+		got, err := io.ReadAll(pair[1])
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("direction %d: %d bytes, err %v", i, len(got), err)
+		}
+		<-sent
+		if _, err := pair[0].Write([]byte("late")); err == nil {
+			t.Error("write after CloseWrite succeeded")
+		}
 	}
 }
 
-func TestEncryptedStreamMultipleBlocks(t *testing.T) {
-	key := DeriveKey("AnotherTestKey123")
-	iv := FixedIV()
-
-	// Write two 32-byte packets
-	pkt1 := bytes.Repeat([]byte{0xAA}, 32)
-	pkt2 := bytes.Repeat([]byte{0xBB}, 32)
-
-	var cipherBuf bytes.Buffer
-	enc, err := NewEncryptWriter(&cipherBuf, key, iv)
-	if err != nil {
+func TestStreamTruncationIsNotEOF(t *testing.T) {
+	client, server, conn, cerr, serr := open(t, testKey, testKey, MessageChannel)
+	if cerr != nil || serr != nil {
+		t.Fatal(cerr, serr)
+	}
+	if _, err := client.Write([]byte("partial")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = enc.Write(pkt1); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = enc.Write(pkt2); err != nil {
-		t.Fatal(err)
-	}
-
-	dec, err := NewDecryptReader(bytes.NewReader(cipherBuf.Bytes()), key, iv)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	got1 := make([]byte, 32)
-	if _, err = io.ReadFull(dec, got1); err != nil {
-		t.Fatal(err)
-	}
-	got2 := make([]byte, 32)
-	if _, err = io.ReadFull(dec, got2); err != nil {
-		t.Fatal(err)
-	}
-
-	if !bytes.Equal(got1, pkt1) {
-		t.Error("packet 1 mismatch")
-	}
-	if !bytes.Equal(got2, pkt2) {
-		t.Error("packet 2 mismatch")
+	_ = conn.Close() // no end marker
+	if _, err := io.ReadAll(server); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("err = %v, want ErrUnexpectedEOF", err)
 	}
 }
 
-// TestHeaderStreamRoundTrip covers the wire format PowerToys has used since it
-// moved to a per-connection salt and IV: 32 cleartext bytes, then ciphertext.
-func TestHeaderStreamRoundTrip(t *testing.T) {
-	const securityKey = "TestSecurityKey!!"
-	plaintext := bytes.Repeat([]byte("mwb protocol data"), 4)[:64]
-
-	var wire bytes.Buffer
-	enc, err := NewEncryptWriterWithHeader(&wire, securityKey)
-	if err != nil {
-		t.Fatalf("NewEncryptWriterWithHeader: %v", err)
+func TestStreamRejectsTampering(t *testing.T) {
+	_, server, conn, cerr, serr := open(t, testKey, testKey, MessageChannel)
+	if cerr != nil || serr != nil {
+		t.Fatal(cerr, serr)
 	}
-	if _, err := enc.Write(plaintext); err != nil {
-		t.Fatalf("write: %v", err)
+	forged := append([]byte{0, 4}, make([]byte, 4+16)...)
+	if _, err := conn.Write(forged); err != nil {
+		t.Fatal(err)
 	}
-
-	// The header must be on the wire ahead of the ciphertext, in the clear.
-	if got, want := wire.Len(), HeaderSize+len(plaintext); got != want {
-		t.Fatalf("wire length = %d, want %d", got, want)
-	}
-	if bytes.Equal(wire.Bytes()[HeaderSize:], plaintext) {
-		t.Error("payload was written in the clear")
-	}
-
-	dec, err := NewDecryptReaderWithHeader(bytes.NewReader(wire.Bytes()), securityKey)
-	if err != nil {
-		t.Fatalf("NewDecryptReaderWithHeader: %v", err)
-	}
-	got := make([]byte, len(plaintext))
-	if _, err := io.ReadFull(dec, got); err != nil {
-		t.Fatalf("read: %v", err)
-	}
-	if !bytes.Equal(got, plaintext) {
-		t.Errorf("round trip = %q, want %q", got, plaintext)
+	if n, err := server.Read(make([]byte, 16)); err == nil || n != 0 {
+		t.Errorf("forged record accepted: n=%d err=%v", n, err)
 	}
 }
 
-// A reader keyed with the wrong security key must not recover the plaintext,
-// even though it parses the same cleartext header.
-func TestHeaderStreamWrongKey(t *testing.T) {
-	var wire bytes.Buffer
-	enc, err := NewEncryptWriterWithHeader(&wire, "TestSecurityKey!!")
-	if err != nil {
-		t.Fatalf("NewEncryptWriterWithHeader: %v", err)
+func TestStreamWrongKey(t *testing.T) {
+	_, _, _, cerr, serr := open(t, testKey, "WrongSecurityKey!", MessageChannel)
+	if cerr == nil || serr == nil {
+		t.Errorf("mismatched keys opened a stream: client %v, server %v", cerr, serr)
 	}
-	plaintext := bytes.Repeat([]byte{0xAB}, 32)
-	if _, err := enc.Write(plaintext); err != nil {
-		t.Fatalf("write: %v", err)
-	}
+}
 
-	dec, err := NewDecryptReaderWithHeader(bytes.NewReader(wire.Bytes()), "WrongSecurityKey!")
-	if err != nil {
-		t.Fatalf("NewDecryptReaderWithHeader: %v", err)
-	}
-	got := make([]byte, len(plaintext))
-	if _, err := io.ReadFull(dec, got); err != nil {
-		t.Fatalf("read: %v", err)
-	}
-	if bytes.Equal(got, plaintext) {
-		t.Error("wrong key decrypted the payload")
+func TestStreamWrongChannel(t *testing.T) {
+	_, _, _, cerr, serr := open(t, testKey, testKey, ClipboardChannel)
+	if cerr == nil || serr == nil {
+		t.Errorf("mismatched channels opened a stream: client %v, server %v", cerr, serr)
 	}
 }

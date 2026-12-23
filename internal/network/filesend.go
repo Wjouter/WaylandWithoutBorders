@@ -76,12 +76,15 @@ func (fs FileSender) Send(paths []string) error {
 	if err != nil {
 		return err
 	}
-	// A file channel ends at EOF. Do not use Conn.Close: it writes a stamped
+	// A file channel ends at its end-of-stream record. Do not use Conn.Close: it writes a stamped
 	// control-channel ByeBye packet, which is not part of this stream.
 	defer func() { _ = conn.raw.Close() }()
 
-	w := &idleWriter{conn: conn.raw, w: conn.enc, timeout: fileWriteIdleTimeout}
-	return filetransfer.Send(w, path, fs.MaxSize)
+	w := &idleWriter{conn: conn.raw, w: conn.stream, timeout: fileWriteIdleTimeout}
+	if err := filetransfer.Send(w, path, fs.MaxSize); err != nil {
+		return err
+	}
+	return conn.CloseWrite()
 }
 
 // filePullTimeout bounds a whole pull. Unlike a push there is no per-write

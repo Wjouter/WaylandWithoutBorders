@@ -25,107 +25,41 @@ const (
 // Conn represents an established, encrypted MWB connection.
 type Conn struct {
 	raw        net.Conn
-	enc        *protocol.EncryptWriter
-	dec        *protocol.DecryptReader
+	stream     *protocol.Stream
 	magic      uint32
 	MachineID  uint32
 	RemoteID   uint32
 	LocalName  string
 	RemoteName string
 	nextID     atomic.Int32
-	sendMu     sync.Mutex   // guards enc.Write — CBC mode is not goroutine-safe
+	sendMu     sync.Mutex   // guards stream writes — the record counter is not goroutine-safe
 	lastRecv   atomic.Int64 // UnixNano of the last packet read from the peer
 }
 
-// Cached key material — PBKDF2 is expensive (50k iterations), only derive once.
+// Cached magic value: it costs 50k SHA-512 rounds, so compute it once per key.
 var (
 	keyMu    sync.Mutex
 	keyCache struct {
-		secret  string
-		magic   uint32
-		magicOK bool
-		legacy  []byte
+		secret string
+		magic  uint32
+		ok     bool
 	}
 )
 
-// legacyCrypto selects the stream encryption PowerToys used before 0.101. It is
-// set once at startup from config, ahead of any connection attempt.
-var legacyCrypto atomic.Bool
-
-// SetLegacyCrypto selects the pre-0.101 PowerToys stream encryption: a fixed
-// PBKDF2 salt and IV at 50,000 iterations, rather than the per-connection
-// random salt and IV that PowerToys has sent in the clear since 0.101. Call it
-// before opening any connection; it is not meant to change at runtime.
-func SetLegacyCrypto(on bool) {
-	legacyCrypto.Store(on)
-}
-
-// resetKeyCacheLocked drops cached material when the security key changes.
-// Callers must hold keyMu.
-func resetKeyCacheLocked(securityKey string) {
-	if keyCache.secret != securityKey {
-		keyCache = struct {
-			secret  string
-			magic   uint32
-			magicOK bool
-			legacy  []byte
-		}{secret: securityKey}
-	}
-}
-
-// getCachedMagic caches the security-key magic value, which costs 50k SHA-512
-// rounds. The stream key is not cached alongside it: outside legacy mode
-// PowerToys picks a fresh PBKDF2 salt per stream, so that key is derived per
-// connection.
 func getCachedMagic(securityKey string) uint32 {
 	keyMu.Lock()
 	defer keyMu.Unlock()
-	resetKeyCacheLocked(securityKey)
-	if !keyCache.magicOK {
-		keyCache.magic = protocol.Get24BitHash(securityKey)
-		keyCache.magicOK = true
+	if !keyCache.ok || keyCache.secret != securityKey {
+		keyCache.secret, keyCache.magic, keyCache.ok = securityKey, protocol.Get24BitHash(securityKey), true
 	}
 	return keyCache.magic
 }
 
-// getCachedLegacyKey caches the pre-0.101 fixed-salt key. It is derived lazily,
-// so a peer on current PowerToys never pays for it.
-func getCachedLegacyKey(securityKey string) []byte {
-	keyMu.Lock()
-	defer keyMu.Unlock()
-	resetKeyCacheLocked(securityKey)
-	if keyCache.legacy == nil {
-		keyCache.legacy = protocol.DeriveKey(securityKey)
-	}
-	return keyCache.legacy
-}
-
-// newEncryptWriter opens the send half of the stream in whichever scheme the
-// Windows peer speaks. The current scheme writes a cleartext salt+IV header
-// first; the legacy one starts straight into ciphertext.
-func newEncryptWriter(w io.Writer, securityKey string) (*protocol.EncryptWriter, error) {
-	if legacyCrypto.Load() {
-		return protocol.NewEncryptWriter(w, getCachedLegacyKey(securityKey), protocol.FixedIV())
-	}
-	return protocol.NewEncryptWriterWithHeader(w, securityKey)
-}
-
-// newDecryptReader opens the receive half. In the current scheme this blocks
-// until the peer has sent its header, which is why callers must flush their own
-// send side first.
-func newDecryptReader(r io.Reader, securityKey string) (*protocol.DecryptReader, error) {
-	if legacyCrypto.Load() {
-		return protocol.NewDecryptReader(r, getCachedLegacyKey(securityKey), protocol.FixedIV())
-	}
-	return protocol.NewDecryptReaderWithHeader(r, securityKey)
-}
-
-// newSecureStream configures TCP options, creates the AES-CBC streams and
-// performs the IV block exchange. It stops before the handshake, because the
-// file-transfer channel shares this encrypted prefix but continues differently
-// on the adjacent clipboard port: it sends a raw Clipboard/ClipboardPush DATA
+// newSecureStream configures TCP options and opens the authenticated stream.
+// It stops before the handshake, because the file-transfer channel shares this
+// prefix but continues differently: it sends a raw Clipboard/ClipboardPush DATA
 // struct where the control channel sends a stamped Handshake packet.
-func newSecureStream(raw net.Conn, securityKey, machineName string, timeout time.Duration) (*Conn, error) {
+func newSecureStream(raw net.Conn, securityKey, machineName string, isClient bool, channel protocol.Channel, timeout time.Duration) (*Conn, error) {
 	if timeout <= 0 {
 		timeout = handshakeTimeout
 	}
@@ -144,49 +78,32 @@ func newSecureStream(raw net.Conn, securityKey, machineName string, timeout time
 		_ = tc.SetReadBuffer(320 * 1024)
 	}
 
-	// Send side first, receive side second. PowerToys builds its encrypted and
-	// decrypted streams lazily, so it may well read before it writes: if we
-	// blocked on its header before flushing our own, both ends would sit
-	// waiting for the other to speak first. The order is harmless in legacy
-	// mode, where neither side sends a header at all.
-	enc, err := newEncryptWriter(raw, securityKey)
+	stream, err := protocol.OpenStream(raw, securityKey, isClient, channel)
 	if err != nil {
-		return nil, fmt.Errorf("encrypt stream: %w", err)
-	}
-
-	// IV exchange: send random 16-byte block, read peer's random block
-	ranData := make([]byte, 16)
-	if _, err := rand.Read(ranData); err != nil {
-		return nil, fmt.Errorf("rand: %w", err)
-	}
-	if _, err := enc.Write(ranData); err != nil {
-		return nil, fmt.Errorf("send IV block: %w", err)
-	}
-
-	dec, err := newDecryptReader(raw, securityKey)
-	if err != nil {
-		return nil, fmt.Errorf("decrypt stream: %w", err)
-	}
-	peerRan := make([]byte, 16)
-	if _, err := io.ReadFull(dec, peerRan); err != nil {
-		return nil, fmt.Errorf("read IV block: %w", err)
+		return nil, fmt.Errorf("secure stream: %w", err)
 	}
 
 	// Generate a machine ID from random data
-	machineID := uint32(ranData[0])<<24 | uint32(ranData[1])<<16 | uint32(ranData[2])<<8 | uint32(ranData[3])
+	var id [4]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return nil, fmt.Errorf("rand: %w", err)
+	}
+	machineID := binary.BigEndian.Uint32(id[:])
 	if machineID == 0 || machineID == 255 {
 		machineID = 1
 	}
 
 	c := &Conn{
 		raw:       raw,
-		enc:       enc,
-		dec:       dec,
+		stream:    stream,
 		magic:     magic,
 		MachineID: machineID,
 		LocalName: machineName,
 	}
 	c.lastRecv.Store(time.Now().UnixNano())
+	// PowerToys drops packets whose ID it saw recently, across connections, so
+	// numbering must not restart at 1 on every reconnect.
+	c.nextID.Store(int32(machineID >> 2))
 
 	return c, nil
 }
@@ -194,20 +111,20 @@ func newSecureStream(raw net.Conn, securityKey, machineName string, timeout time
 // setupConn establishes the control connection: secure stream, then handshake.
 // Outbound connections always take this path.
 func setupConn(raw net.Conn, securityKey, machineName string, timeout time.Duration) (*Conn, error) {
-	c, err := newSecureStream(raw, securityKey, machineName, timeout)
+	c, err := newSecureStream(raw, securityKey, machineName, true, protocol.MessageChannel, timeout)
 	if err != nil {
 		return nil, err
 	}
-	if err := c.finishControlSetup(machineName, nil); err != nil {
+	if err := c.finishControlSetup(machineName); err != nil {
 		return nil, err
 	}
 	return c, nil
 }
 
 // finishControlSetup completes a control connection once the secure stream
-// exists. first is a packet already read from the stream, or nil.
-func (c *Conn) finishControlSetup(machineName string, first *protocol.Packet) error {
-	if err := c.doHandshake(machineName, first); err != nil {
+// exists.
+func (c *Conn) finishControlSetup(machineName string) error {
+	if err := c.doHandshake(machineName); err != nil {
 		return fmt.Errorf("handshake: %w", err)
 	}
 
@@ -401,7 +318,7 @@ type InboundFile func(c *Conn, push bool)
 // allowedHost restricts inbound connections to the configured peer. Hostnames
 // are resolved once at listener startup; resolution failure disables inbound
 // connections while leaving the outbound retry path available.
-func ListenAndAccept(port int, securityKey, machineName, allowedHost string, onFile InboundFile, stop chan struct{}) (chan *Conn, error) {
+func ListenAndAccept(port int, securityKey, machineName, allowedHost string, stop chan struct{}) (chan *Conn, error) {
 	connCh := make(chan *Conn, 1)
 	allowedIPs, resolveErr := resolveAllowedPeer(allowedHost)
 	if resolveErr != nil {
@@ -474,52 +391,14 @@ func ListenAndAccept(port int, securityKey, machineName, allowedHost string, onF
 
 				slog.Info("incoming connection", "remote", raw.RemoteAddr())
 
-				conn, err := newSecureStream(raw, securityKey, machineName, handshakeTimeout)
+				conn, err := newSecureStream(raw, securityKey, machineName, false, protocol.MessageChannel, handshakeTimeout)
 				if err != nil {
 					slog.Error("incoming stream setup failed", "remote", raw.RemoteAddr(), "err", err)
 					_ = raw.Close()
 					return
 				}
 
-				// The first packet decides what this connection is. It must be
-				// read before anything is sent: a file-sending peer reads our
-				// first packet as its header and aborts on an unexpected type.
-				first, err := conn.RecvPacket()
-				if err != nil {
-					slog.Error("incoming first packet failed", "remote", raw.RemoteAddr(), "err", err)
-					_ = raw.Close()
-					return
-				}
-
-				if first.Type == protocol.Clipboard || first.Type == protocol.ClipboardPush {
-					if onFile == nil {
-						slog.Debug("file transfer offered but no handler registered", "remote", raw.RemoteAddr())
-						_ = raw.Close()
-						return
-					}
-					// MWB's ShakeHand reads a 64-byte header from its peer in
-					// both roles, so a pushing Windows client sits in ReadEx
-					// until its 30s receive timeout unless this side answers,
-					// and then reports the channel as rejected. Mirror what MWB
-					// sends from the accepting side: a header naming us.
-					ack := &protocol.Packet{Type: protocol.ClipboardPush, Src: conn.MachineID}
-					ack.SetMachineName(machineName)
-					if err := conn.sendChannelHeader(ack); err != nil {
-						slog.Warn("file channel: could not acknowledge peer",
-							"remote", raw.RemoteAddr(), "err", err)
-						_ = raw.Close()
-						return
-					}
-
-					if err := raw.SetDeadline(time.Time{}); err != nil {
-						slog.Warn("clear file transfer deadline", "err", err)
-					}
-					onFile(conn, first.Type == protocol.ClipboardPush)
-					_ = raw.Close()
-					return
-				}
-
-				if err := conn.finishControlSetup(machineName, first); err != nil {
+				if err := conn.finishControlSetup(machineName); err != nil {
 					slog.Error("incoming handshake failed", "remote", raw.RemoteAddr(), "err", err)
 					_ = raw.Close()
 					return
@@ -538,93 +417,47 @@ func ListenAndAccept(port int, securityKey, machineName, allowedHost string, onF
 	return connCh, nil
 }
 
-func (c *Conn) doHandshake(machineName string, first *protocol.Packet) error {
-	hs := &protocol.Packet{
-		Type: protocol.Handshake,
-		ID:   1,
-		Src:  c.MachineID,
-		Des:  0,
-	}
-
-	// Random machine fields for challenge
-	challenge := make([]byte, 16)
-	_, _ = rand.Read(challenge)
-	hs.Handshake.Machine1 = uint32(challenge[0])<<24 | uint32(challenge[1])<<16 | uint32(challenge[2])<<8 | uint32(challenge[3])
-	hs.Handshake.Machine2 = uint32(challenge[4])<<24 | uint32(challenge[5])<<16 | uint32(challenge[6])<<8 | uint32(challenge[7])
-	hs.Handshake.Machine3 = uint32(challenge[8])<<24 | uint32(challenge[9])<<16 | uint32(challenge[10])<<8 | uint32(challenge[11])
-	hs.Handshake.Machine4 = uint32(challenge[12])<<24 | uint32(challenge[13])<<16 | uint32(challenge[14])<<8 | uint32(challenge[15])
+// doHandshake identifies both machines. The stream already authenticated the
+// peer, so each side sends one Handshake naming itself and there is no ack:
+// PowerToys drops a connection that sends a second one.
+func (c *Conn) doHandshake(machineName string) error {
+	hs := &protocol.Packet{Type: protocol.Handshake, Src: c.MachineID}
 	hs.SetMachineName(machineName)
-
-	// Expected response: bitwise inverted fields
-	expect1 := ^hs.Handshake.Machine1
-	expect2 := ^hs.Handshake.Machine2
-	expect3 := ^hs.Handshake.Machine3
-	expect4 := ^hs.Handshake.Machine4
-
-	// Send 10 handshake packets (per MWB protocol)
-	for i := 0; i < 10; i++ {
-		if err := c.SendPacket(hs); err != nil {
-			return fmt.Errorf("send handshake %d: %w", i, err)
-		}
+	if err := c.SendPacket(hs); err != nil {
+		return fmt.Errorf("send: %w", err)
 	}
 
-	// Read packets until we get a valid HandshakeAck. setupConn applies the
-	// deadline for the full IV exchange and handshake, including writes.
-	for i := 0; i < 20; i++ {
-		pkt := first
-		first = nil
-		if pkt == nil {
-			var err error
-			if pkt, err = c.RecvPacket(); err != nil {
-				return fmt.Errorf("recv: %w", err)
-			}
-		}
-
-		if pkt.Type == protocol.Handshake {
-			// Peer's handshake; respond with ACK
-			ack := &protocol.Packet{
-				Type: protocol.HandshakeAck,
-				Src:  c.MachineID,
-				Des:  pkt.Src,
-			}
-			ack.Handshake.Machine1 = ^pkt.Handshake.Machine1
-			ack.Handshake.Machine2 = ^pkt.Handshake.Machine2
-			ack.Handshake.Machine3 = ^pkt.Handshake.Machine3
-			ack.Handshake.Machine4 = ^pkt.Handshake.Machine4
-			ack.SetMachineName(machineName)
-			if err := c.SendPacket(ack); err != nil {
-				return fmt.Errorf("send handshake ack: %w", err)
-			}
-			continue
-		}
-
-		if pkt.Type == protocol.HandshakeAck {
-			if pkt.Handshake.Machine1 == expect1 &&
-				pkt.Handshake.Machine2 == expect2 &&
-				pkt.Handshake.Machine3 == expect3 &&
-				pkt.Handshake.Machine4 == expect4 {
-				c.RemoteName = pkt.MachineName()
-				c.RemoteID = pkt.Src
-				slog.Info("handshake complete", "remote", c.RemoteName, "remoteID", c.RemoteID)
-				return nil
-			}
-			return fmt.Errorf("handshake verification failed")
-		}
+	peer, err := c.RecvPacket()
+	if err != nil {
+		return fmt.Errorf("recv: %w", err)
 	}
-
-	return fmt.Errorf("no HandshakeAck received")
+	if peer.Type != protocol.Handshake || peer.Src == 0 || peer.Src == protocol.IDAll || peer.MachineName() == "" {
+		return fmt.Errorf("peer did not identify itself (packet type %d)", peer.Type)
+	}
+	c.RemoteName, c.RemoteID = peer.MachineName(), peer.Src
+	slog.Info("handshake complete", "remote", c.RemoteName, "remoteID", c.RemoteID)
+	return nil
 }
 
 // Reader exposes the decrypted stream. The file-transfer channel reads its
 // header and body directly from here rather than as packets.
-func (c *Conn) Reader() io.Reader { return c.dec }
+func (c *Conn) Reader() io.Reader { return c.stream }
 
 // Writer exposes the encrypted stream for the same reason.
-func (c *Conn) Writer() io.Writer { return c.enc }
+func (c *Conn) Writer() io.Writer { return c.stream }
+
+// CloseWrite sends the authenticated end of stream. A file channel needs it:
+// the receiver discards anything not followed by it.
+func (c *Conn) CloseWrite() error {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	_ = c.raw.SetWriteDeadline(time.Now().Add(handshakeTimeout))
+	return c.stream.CloseWrite()
+}
 
 // SendPacket marshals, stamps, and sends a packet with a 500ms write deadline
 // matching OG MWB's SendTimeout to prevent stuck writes from blocking.
-// sendMu serializes all writes: cipher.CBCEncrypter mutates internal IV state
+// sendMu serializes all writes: the record counter advances
 // on every call and is not safe for concurrent use.
 func (c *Conn) SendPacket(p *protocol.Packet) error {
 	// Wrap before reaching 0x7FFFFFFF — protocol requires non-zero, non-negative IDs.
@@ -637,7 +470,7 @@ func (c *Conn) SendPacket(p *protocol.Packet) error {
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
 	_ = c.raw.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
-	_, err := c.enc.Write(buf)
+	_, err := c.stream.Write(buf)
 	return err
 }
 
@@ -659,7 +492,7 @@ func (c *Conn) SendPackets(pkts []*protocol.Packet) error {
 		buf := p.Marshal()
 		protocol.StampPacket(buf, c.magic)
 		_ = c.raw.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
-		if _, err := c.enc.Write(buf); err != nil {
+		if _, err := c.stream.Write(buf); err != nil {
 			return err
 		}
 	}
@@ -680,7 +513,7 @@ func (c *Conn) sendChannelHeader(p *protocol.Packet) error {
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
 	_ = c.raw.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
-	n, err := c.enc.Write(buf)
+	n, err := c.stream.Write(buf)
 	if err != nil {
 		return err
 	}
@@ -701,13 +534,23 @@ func (c *Conn) sendChannelHeader(p *protocol.Packet) error {
 // which was the cause of outbound transfers being silently rejected.
 func (c *Conn) recvChannelHeader() (*protocol.Packet, error) {
 	buf := make([]byte, protocol.PacketSizeEx)
-	if _, err := io.ReadFull(c.dec, buf); err != nil {
+	if _, err := io.ReadFull(c.stream, buf); err != nil {
 		return nil, fmt.Errorf("read channel header: %w", err)
 	}
 	if buf[1] != 0 || buf[2] != 0 || buf[3] != 0 {
 		return nil, fmt.Errorf("file channel header is stamped: type word 0x%08x", binary.LittleEndian.Uint32(buf[:4]))
 	}
 	return protocol.UnmarshalPacket(buf)
+}
+
+// awaitEnd consumes the peer's end of stream.
+func (c *Conn) awaitEnd() error {
+	var one [1]byte
+	n, err := c.stream.Read(one[:])
+	if n == 0 && err == io.EOF {
+		return nil
+	}
+	return fmt.Errorf("expected end of stream after the header, got %d bytes: %v", n, err)
 }
 
 // RecvPacket reads, validates, and unmarshals a packet.
@@ -724,7 +567,7 @@ func (c *Conn) silentFor(now time.Time) time.Duration {
 
 func (c *Conn) RecvPacket() (*protocol.Packet, error) {
 	buf := make([]byte, protocol.PacketSize)
-	if _, err := io.ReadFull(c.dec, buf); err != nil {
+	if _, err := io.ReadFull(c.stream, buf); err != nil {
 		return nil, fmt.Errorf("read packet: %w", err)
 	}
 	// Any bytes from the peer prove the link is alive — feeds the heartbeat
@@ -740,7 +583,7 @@ func (c *Conn) RecvPacket() (*protocol.Packet, error) {
 	pt := protocol.PackageType(buf[0])
 	if protocol.IsBigPacket(pt) {
 		ext := make([]byte, protocol.PacketSize)
-		if _, err := io.ReadFull(c.dec, ext); err != nil {
+		if _, err := io.ReadFull(c.stream, ext); err != nil {
 			return nil, fmt.Errorf("read extended: %w", err)
 		}
 		full := make([]byte, protocol.PacketSizeEx)
@@ -805,7 +648,7 @@ func dialFileChannel(addr, securityKey, machineName string, machineID uint32, ti
 		return nil, fmt.Errorf("dial file channel: %w", err)
 	}
 
-	c, err := newSecureStream(raw, securityKey, machineName, timeout)
+	c, err := newSecureStream(raw, securityKey, machineName, true, protocol.ClipboardChannel, timeout)
 	if err != nil {
 		_ = raw.Close()
 		return nil, err
@@ -842,6 +685,17 @@ func dialFileChannel(addr, securityKey, machineName string, machineID uint32, ti
 	if reply.Type != protocol.Clipboard && reply.Type != protocol.ClipboardPush {
 		_ = raw.Close()
 		return nil, fmt.Errorf("receive file channel header: unexpected type %d", reply.Type)
+	}
+	// The side with no payload ends its stream after identifying itself, and the
+	// sender waits to see that end before writing.
+	if kind == protocol.Clipboard {
+		err = c.CloseWrite()
+	} else {
+		err = c.awaitEnd()
+	}
+	if err != nil {
+		_ = raw.Close()
+		return nil, fmt.Errorf("finish file channel header: %w", err)
 	}
 	c.RemoteName = reply.MachineName()
 	c.RemoteID = reply.Src

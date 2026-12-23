@@ -1,47 +1,7 @@
 // internal/protocol/crypto_test.go
 package protocol
 
-import (
-	"bytes"
-	"testing"
-)
-
-func TestDeriveKey(t *testing.T) {
-	key1 := DeriveKey("TestSecurityKey!!")
-	key2 := DeriveKey("TestSecurityKey!!")
-	if len(key1) != 32 {
-		t.Fatalf("key length = %d, want 32", len(key1))
-	}
-	for i := range key1 {
-		if key1[i] != key2[i] {
-			t.Fatal("same input should produce same key")
-		}
-	}
-	key3 := DeriveKey("DifferentKey12345")
-	same := true
-	for i := range key1 {
-		if key1[i] != key3[i] {
-			same = false
-			break
-		}
-	}
-	if same {
-		t.Fatal("different input should produce different key")
-	}
-}
-
-func TestFixedIV(t *testing.T) {
-	iv := FixedIV()
-	if len(iv) != 16 {
-		t.Fatalf("iv length = %d, want 16", len(iv))
-	}
-	expected := []byte("1844674407370955")
-	for i := range iv {
-		if iv[i] != expected[i] {
-			t.Errorf("iv[%d] = %d, want %d", i, iv[i], expected[i])
-		}
-	}
-}
+import "testing"
 
 func TestGet24BitHash(t *testing.T) {
 	h1 := Get24BitHash("TestSecurityKey!!")
@@ -55,19 +15,6 @@ func TestGet24BitHash(t *testing.T) {
 	}
 	if Get24BitHash("") != 0 {
 		t.Error("empty string should return 0")
-	}
-}
-
-func TestPBKDF2SaltIsUTF16LE(t *testing.T) {
-	salt := pbkdf2Salt()
-	if len(salt) != 40 {
-		t.Fatalf("salt length = %d, want 40", len(salt))
-	}
-	if salt[0] != 0x31 || salt[1] != 0x00 {
-		t.Errorf("salt[0:2] = [%x, %x], want [31, 00]", salt[0], salt[1])
-	}
-	if salt[2] != 0x38 || salt[3] != 0x00 {
-		t.Errorf("salt[2:4] = [%x, %x], want [38, 00]", salt[2], salt[3])
 	}
 }
 
@@ -94,31 +41,5 @@ func TestChecksumAndMagic(t *testing.T) {
 	buf[15] ^= 0xFF
 	if err := ValidatePacket(buf, magic); err == nil {
 		t.Error("validation should fail after corruption")
-	}
-}
-
-func TestDeriveKeyWithSalt(t *testing.T) {
-	salt1 := bytes.Repeat([]byte{0x01}, SaltSize)
-	salt2 := bytes.Repeat([]byte{0x02}, SaltSize)
-
-	key1 := DeriveKeyWithSalt("TestSecurityKey!!", salt1)
-	if len(key1) != aesKeySize {
-		t.Fatalf("key length = %d, want %d", len(key1), aesKeySize)
-	}
-
-	// Same key and salt must reproduce the same bytes.
-	if !bytes.Equal(key1, DeriveKeyWithSalt("TestSecurityKey!!", salt1)) {
-		t.Error("derivation is not deterministic for a fixed key and salt")
-	}
-
-	// A different salt must produce a different key — that is the whole point
-	// of PowerToys sending a fresh salt per connection.
-	if bytes.Equal(key1, DeriveKeyWithSalt("TestSecurityKey!!", salt2)) {
-		t.Error("different salts produced the same key")
-	}
-
-	// So must a different security key.
-	if bytes.Equal(key1, DeriveKeyWithSalt("DifferentKey12345", salt1)) {
-		t.Error("different security keys produced the same key")
 	}
 }

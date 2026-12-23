@@ -296,13 +296,13 @@ func TestDialFile_SendsRawPasteableChannelHeader(t *testing.T) {
 		}
 		defer func() { _ = raw.Close() }()
 
-		peer, setupErr := newSecureStream(raw, testKey, "windows", 5*time.Second)
+		peer, setupErr := newSecureStream(raw, testKey, "windows", false, protocol.ClipboardChannel, 5*time.Second)
 		if setupErr != nil {
 			seen <- observed{err: setupErr}
 			return
 		}
 		buf := make([]byte, protocol.PacketSizeEx)
-		if _, readErr := io.ReadFull(peer.dec, buf); readErr != nil {
+		if _, readErr := io.ReadFull(peer.stream, buf); readErr != nil {
 			seen <- observed{err: readErr}
 			return
 		}
@@ -311,6 +311,9 @@ func TestDialFile_SendsRawPasteableChannelHeader(t *testing.T) {
 			ack := &protocol.Packet{Type: protocol.ClipboardPush, Src: 77}
 			ack.SetMachineName("windows")
 			parseErr = peer.sendChannelHeader(ack)
+		}
+		if parseErr == nil {
+			parseErr = peer.CloseWrite()
 		}
 		seen <- observed{raw: buf, pkt: pkt, err: parseErr}
 	}()
@@ -456,8 +459,11 @@ func TestFilePuller_PullsAPeersFile(t *testing.T) {
 	stop := make(chan struct{})
 	onFile := func(c *Conn, push bool) {
 		gotPush <- push
-		if err := filetransfer.Send(c.enc, src, filetransfer.DefaultMaxSize); err != nil {
+		if err := filetransfer.Send(c.Writer(), src, filetransfer.DefaultMaxSize); err != nil {
 			t.Errorf("serve: %v", err)
+		}
+		if err := c.CloseWrite(); err != nil {
+			t.Errorf("end: %v", err)
 		}
 	}
 	if err := ListenFileChannel(port, testKey, "listener", "127.0.0.1", staticMachineID(77), onFile, stop); err != nil {

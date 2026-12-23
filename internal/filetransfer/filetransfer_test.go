@@ -197,20 +197,15 @@ func TestDestPath_StaysInsideDir(t *testing.T) {
 
 // --- streaming ---
 
-// wire builds what a real sender puts on the stream: the fixed header followed
-// by a block-aligned body, since the transport is raw AES-CBC and only ever
-// carries whole blocks.
+// wire builds what a real sender puts on the stream: the fixed header and then
+// the body. A bytes.Reader's EOF stands in for the end-of-stream record.
 func wire(t *testing.T, h Header, body []byte) []byte {
 	t.Helper()
 	hdr, err := EncodeHeader(h)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var padded bytes.Buffer
-	if _, err := writeAligned(&padded, bytes.NewReader(body), int64(len(body))); err != nil {
-		t.Fatal(err)
-	}
-	return append(hdr, padded.Bytes()...)
+	return append(hdr, body...)
 }
 
 func TestReceive_WritesFile(t *testing.T) {
@@ -287,12 +282,11 @@ func TestReceive_UnderDeclaredSizeCannotOverrun(t *testing.T) {
 	body := bytes.Repeat([]byte("A"), 4096)
 	in := bytes.NewReader(wire(t, Header{Size: 10, Name: "lie.bin"}, body))
 
-	res, err := Receive(in, dir, DefaultMaxSize)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := Receive(in, dir, DefaultMaxSize); !errors.Is(err, ErrShortBody) {
+		t.Errorf("err = %v; data past the declared size must be rejected", err)
 	}
-	if res.Size != 10 {
-		t.Errorf("wrote %d bytes, want exactly the declared 10", res.Size)
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Errorf("rejected transfer left %d files", len(entries))
 	}
 }
 
@@ -463,7 +457,7 @@ func TestReceive_TruncatedInlineIsShortBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := bytes.NewReader(append(hdr, make([]byte, blockSize)...))
+	in := bytes.NewReader(append(hdr, make([]byte, 16)...))
 
 	if _, err := Receive(in, dir, DefaultMaxSize); !errors.Is(err, ErrShortBody) {
 		t.Errorf("err = %v, want ErrShortBody", err)
@@ -495,82 +489,5 @@ func TestReceive_CreatesDestinationDirectory(t *testing.T) {
 	}
 	if _, err := os.Stat(res.Path); err != nil {
 		t.Errorf("file not written: %v", err)
-	}
-}
-
-// --- block alignment ---
-
-// The transport is raw AES-CBC: EncryptWriter refuses a partial block and
-// DecryptReader consumes a whole one regardless of the caller's buffer. Every
-// size that is not a multiple of 16 exercises the padding path, and getting it
-// wrong truncates the tail of the file.
-func TestAlignedRoundTrip_AllTailLengths(t *testing.T) {
-	for size := 0; size <= 64; size++ {
-		body := bytes.Repeat([]byte{0xAB}, size)
-
-		var wire bytes.Buffer
-		sent, err := writeAligned(&wire, bytes.NewReader(body), int64(size))
-		if err != nil {
-			t.Fatalf("size %d: writeAligned: %v", size, err)
-		}
-		if sent != int64(size) {
-			t.Fatalf("size %d: sent %d", size, sent)
-		}
-		if wire.Len()%blockSize != 0 {
-			t.Fatalf("size %d: wire is %d bytes, not block aligned", size, wire.Len())
-		}
-
-		var out bytes.Buffer
-		got, err := readAligned(&out, &wire, int64(size))
-		if err != nil {
-			t.Fatalf("size %d: readAligned: %v", size, err)
-		}
-		if got != int64(size) || !bytes.Equal(out.Bytes(), body) {
-			t.Errorf("size %d: round trip gave %d bytes %q", size, got, out.Bytes())
-		}
-	}
-}
-
-// Padding must be zeros, not leftover buffer contents from a previous chunk.
-func TestWriteAligned_PadsWithZeros(t *testing.T) {
-	var wire bytes.Buffer
-	if _, err := writeAligned(&wire, bytes.NewReader([]byte("abc")), 3); err != nil {
-		t.Fatal(err)
-	}
-	if wire.Len() != blockSize {
-		t.Fatalf("wire = %d bytes, want %d", wire.Len(), blockSize)
-	}
-	if !bytes.Equal(wire.Bytes()[3:], make([]byte, blockSize-3)) {
-		t.Errorf("padding = %v, want zeros", wire.Bytes()[3:])
-	}
-}
-
-// Sizes spanning multiple buffer fills must stay aligned throughout.
-func TestAlignedRoundTrip_LargeUnaligned(t *testing.T) {
-	const size = copyBufSize*2 + 7
-	body := bytes.Repeat([]byte("Q"), size)
-
-	var wire bytes.Buffer
-	if _, err := writeAligned(&wire, bytes.NewReader(body), size); err != nil {
-		t.Fatal(err)
-	}
-	if wire.Len()%blockSize != 0 {
-		t.Fatalf("wire is %d bytes, not block aligned", wire.Len())
-	}
-
-	var out bytes.Buffer
-	if _, err := readAligned(&out, &wire, size); err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(out.Bytes(), body) {
-		t.Errorf("round trip corrupted %d bytes", size)
-	}
-}
-
-func TestAlignedLen(t *testing.T) {
-	for in, want := range map[int64]int64{0: 0, 1: 16, 15: 16, 16: 16, 17: 32, 1024: 1024, 1025: 1040} {
-		if got := alignedLen(in); got != want {
-			t.Errorf("alignedLen(%d) = %d, want %d", in, got, want)
-		}
 	}
 }

@@ -49,7 +49,7 @@ No extra software needed on Windows beyond PowerToys, which bundles Mouse Withou
 - **Clipboard & file sync** — Copy text, images, **or files** on one machine and paste on the other
 - **Keyboard forwarding** — Type on your Linux keyboard, text appears on Windows
 - **Full mouse support** — Scroll wheel, touchpad two-finger scroll, horizontal scroll, middle click, and side buttons (back/forward)
-- **Encrypted** — AES-256-CBC encryption with PBKDF2 key derivation
+- **Encrypted** — AES-256-GCM authenticated encryption with PBKDF2 key derivation
 - **Remembered permission** — The Wayland capture prompt only appears once (persists across reboots)
 - **Lightweight** — Single Go binary, minimal dependencies
 
@@ -92,9 +92,8 @@ Everything below is added on top of [lucky-verma/mwb-linux](https://github.com/l
 
 ## Installation
 
-**PowerToys compatibility:** v0.6.3 defaults to PowerToys 0.101 or newer.
-If Windows runs PowerToys 0.100.2 or older, add `legacy_crypto = true` to
-`~/.config/mwb/config.toml` before upgrading. Keep your existing security key.
+**PowerToys compatibility:** requires PowerToys 0.103 or newer on Windows. For
+an older PowerToys, stay on an older mwb build. Keep your existing security key.
 
 Install **from source** — this fork isn't published as a prebuilt package. The
 whole thing is a single Go binary; the steps below are complete for a fresh
@@ -267,7 +266,7 @@ the folder where you paste it in your file manager. Requires `wl-clipboard` on W
 MWB Linux implements the full Mouse Without Borders protocol:
 
 1. **Dual-mode connection** — Listens on port 15101 AND connects outbound (first one wins)
-2. **Handshake** — AES-256-CBC encrypted challenge-response with PBKDF2-SHA512 key derivation
+2. **Handshake** — AES-256-GCM stream keyed by PBKDF2-SHA512, then one identification packet each way
 3. **Heartbeats** — Proactive keepalive every 5s prevents Windows from dropping the connection
 4. **Edge detection** — 10ms cursor polling detects screen edges, instant switching with bounce prevention
 5. **Input forwarding** — Mouse (absolute coords) and keyboard (VK codes) sent as MWB packets
@@ -302,8 +301,8 @@ and machines you trust.
 - **No sudo.** Run as your normal user (in the `input` group); `sudo mwb` can
   attach to the wrong session and is unnecessary.
 
-For compatibility, the transport uses the original MWB AES-256-CBC protocol
-rather than a modern authenticated-encryption protocol. Treat the peer-IP check
+The transport is the PowerToys 0.103 AES-256-GCM protocol, which rejects
+tampered or truncated data. Treat the peer-IP check
 as an additional network boundary, not as a replacement for the shared key, and
 keep the client on a trusted network segment.
 
@@ -327,7 +326,6 @@ keep the client on a trusted network segment.
 | `file_transfer` | true | Enable the MWB file copy channel. Keep `clipboard = true`: clipboard events trigger transfers in both directions |
 | `file_dir` | — | Deprecated and ignored. Windows files use hidden clipboard backing storage under `$XDG_CACHE_HOME/mwb/clipboard` and a native GNOME/generic file selection, then appear in a visible folder only on paste |
 | `max_file_size` | 104857600 | Per-transfer cap in bytes. The default matches MWB's own 100 MB limit; a stock Windows peer neither sends nor accepts more |
-| `legacy_crypto` | false | Use the stream encryption PowerToys used before 0.101 (fixed salt and IV, 50,000 PBKDF2 iterations). Only needed for a Windows peer pinned to an older PowerToys |
 | `keyboard_layout` | auto | Inbound Windows-to-Linux keyboard mapping. `auto` detects the local Linux layout when possible; supported profiles include `us`, `de`, `fr`, `be`, `es`, `it`, `gb`, `pt`, `no`/`dk`/`se`/`fi`, `ch`, and `nl` |
 
 > **Config file security:** `config.toml` stores the security key in plaintext.
@@ -431,7 +429,7 @@ internal/
   config/             TOML configuration
   input/              Virtual mouse/keyboard via uinput
   network/            TCP connection, encryption, packet send/receive
-  protocol/           MWB packet types, serialization, AES-256-CBC
+  protocol/           MWB packet types, serialization, AES-256-GCM
 docs/
   README.md           Documentation index
   architecture.md     Runtime design and contributor invariants

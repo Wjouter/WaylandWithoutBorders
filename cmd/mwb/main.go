@@ -107,13 +107,6 @@ func main() {
 	clipboardEnabled := cfg.ClipboardEnabled() && !*noClipboard
 	keyboardLayout := input.ResolveKeyboardLayout(cfg.KeyboardLayout)
 
-	// PowerToys 0.101 changed the stream encryption. Pick the scheme before any
-	// connection is attempted.
-	network.SetLegacyCrypto(cfg.LegacyCryptoEnabled())
-	if cfg.LegacyCryptoEnabled() {
-		slog.Warn("legacy_crypto is set: using the stream encryption PowerToys used before 0.101")
-	}
-
 	slog.Debug("debug logging enabled")
 	slog.Info("mwb starting", "host", cfg.Host, "port", cfg.MessagePort(), "name", cfg.Name, "bidirectional", bidi, "edge", *edgeSide, "clipboard", clipboardEnabled, "keyboard_layout", keyboardLayout)
 
@@ -178,7 +171,7 @@ func main() {
 	// Start TCP server to accept incoming connections from Windows MWB.
 	// Only the configured host (cfg.Host) is accepted as an inbound peer.
 	serverStop := make(chan struct{})
-	incomingCh, err := network.ListenAndAccept(cfg.MessagePort(), cfg.Key, cfg.Name, cfg.Host, onFile, serverStop)
+	incomingCh, err := network.ListenAndAccept(cfg.MessagePort(), cfg.Key, cfg.Name, cfg.Host, serverStop)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error starting listener: %v\n", err)
 		fmt.Fprintln(os.Stderr, "Is another mwb instance already running?")

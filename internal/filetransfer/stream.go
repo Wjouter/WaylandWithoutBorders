@@ -53,7 +53,7 @@ func Receive(r io.Reader, dir string, maxSize int64) (*Result, error) {
 		// accept path allows. Let append grow against real data instead.
 		body := make([]byte, 0, inlineInitialCap)
 		buf := &limitedBuffer{buf: &body, limit: maxSize}
-		if _, err := readAligned(buf, r, hdr.Size); err != nil {
+		if _, err := readBody(buf, r, hdr.Size); err != nil {
 			return nil, fmt.Errorf("read inline payload: %w", err)
 		}
 		return &Result{Name: hdr.Name, Size: int64(len(body)), Inline: body}, nil
@@ -83,7 +83,7 @@ func Receive(r io.Reader, dir string, maxSize int64) (*Result, error) {
 		return nil, fmt.Errorf("create %s: %w", part, err)
 	}
 
-	written, copyErr := readAligned(f, r, hdr.Size)
+	written, copyErr := readBody(f, r, hdr.Size)
 	closeErr := f.Close()
 
 	if copyErr != nil {
@@ -166,8 +166,8 @@ func Send(w io.Writer, path string, maxSize int64) error {
 
 	// Bound the copy by the size already announced. A file growing mid-transfer
 	// must not desynchronise the peer, which stops reading at the declared size.
-	sent, err := writeAligned(w, f, size)
-	if err != nil {
+	sent, err := io.CopyN(w, f, size)
+	if err != nil && !errors.Is(err, io.EOF) {
 		return fmt.Errorf("send body: %w", err)
 	}
 	if sent != size {
@@ -176,6 +176,23 @@ func Send(w io.Writer, path string, maxSize int64) error {
 
 	slog.Info("sent file", "path", path, "bytes", sent)
 	return nil
+}
+
+// readBody copies exactly size bytes and then requires the end of the stream.
+// The end marker is authenticated, so nothing is published without it.
+func readBody(w io.Writer, r io.Reader, size int64) (int64, error) {
+	written, err := io.CopyN(w, r, size)
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return written, fmt.Errorf("%w: got %d of %d bytes", ErrShortBody, written, size)
+	}
+	if err != nil {
+		return written, err
+	}
+	var extra [1]byte
+	if n, err := io.ReadFull(r, extra[:]); n != 0 || err != io.EOF {
+		return written, fmt.Errorf("%w: no end of stream after %d bytes: %v", ErrShortBody, size, err)
+	}
+	return written, nil
 }
 
 func removePartial(path string) {

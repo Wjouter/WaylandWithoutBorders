@@ -72,6 +72,9 @@ func TestFileChannel_EndToEnd(t *testing.T) {
 	if err := filetransfer.Send(conn.Writer(), src, filetransfer.DefaultMaxSize); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
+	if err := conn.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
 	_ = conn.raw.Close()
 
 	done := make(chan struct{})
@@ -104,7 +107,7 @@ func TestFileChannel_ControlHandshakeStillWorks(t *testing.T) {
 	port := freePort(t)
 	stop := make(chan struct{})
 
-	connCh, err := ListenAndAccept(port, testKey, "listener", "127.0.0.1", nil, stop)
+	connCh, err := ListenAndAccept(port, testKey, "listener", "127.0.0.1", stop)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,33 +134,19 @@ func TestFileChannel_ControlHandshakeStillWorks(t *testing.T) {
 	}
 }
 
-// With no handler registered the previous behaviour must hold: file
-// connections are closed rather than served.
-func TestFileChannel_NilHandlerRejects(t *testing.T) {
+// A file channel on the control port is refused: the hello names its purpose.
+func TestFileChannel_ControlPortRefusesClipboard(t *testing.T) {
 	port := freePort(t)
 	stop := make(chan struct{})
 
-	if _, err := ListenAndAccept(port, testKey, "listener", "127.0.0.1", nil, stop); err != nil {
+	if _, err := ListenAndAccept(port, testKey, "listener", "127.0.0.1", stop); err != nil {
 		t.Fatal(err)
 	}
 	defer close(stop)
 	time.Sleep(200 * time.Millisecond)
 
-	conn, err := DialFile(fmt.Sprintf("127.0.0.1:%d", port), testKey, "sender", 42, 5*time.Second)
-	if err != nil {
-		return // refused during setup is an acceptable rejection
-	}
-	defer func() { _ = conn.Close() }()
-
-	// The listener should close the connection; a write plus read must fail.
-	_ = conn.raw.SetDeadline(time.Now().Add(3 * time.Second))
-	hdr, err := filetransfer.EncodeHeader(filetransfer.Header{Size: 4, Name: "x.bin"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _ = conn.Writer().Write(hdr)
-	buf := make([]byte, 1)
-	if _, err := conn.raw.Read(buf); err == nil {
-		t.Error("connection stayed open with no file handler registered")
+	if conn, err := DialFile(fmt.Sprintf("127.0.0.1:%d", port), testKey, "sender", 42, 5*time.Second); err == nil {
+		_ = conn.raw.Close()
+		t.Fatal("control port accepted a clipboard channel")
 	}
 }

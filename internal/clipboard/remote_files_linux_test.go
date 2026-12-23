@@ -19,13 +19,7 @@ func fileChannelPayload(t *testing.T, name string, body []byte) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The encrypted MWB stream carries whole AES blocks; the receiver discards
-	// zero padding beyond the declared body size.
-	paddedLen := (len(body) + 15) / 16 * 16
-	payload := make([]byte, len(header)+paddedLen)
-	copy(payload, header)
-	copy(payload[len(header):], body)
-	return payload
+	return append(header, body...)
 }
 
 func TestHandleFileChannelStagesUntilPaste(t *testing.T) {

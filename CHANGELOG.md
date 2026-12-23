@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Compatibility
+- Speak the PowerToys 0.103 protocol (AES-256-GCM). PowerToys 0.102 and older
+  are no longer supported, and the `legacy_crypto` setting is gone. Existing
+  security keys remain valid.
+
 ## [0.6.3] - 2026-09-15
 
 ### Compatibility

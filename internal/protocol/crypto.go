@@ -3,42 +3,8 @@ package protocol
 
 import (
 	"crypto/sha512"
-	"encoding/binary"
 	"fmt"
-
-	"golang.org/x/crypto/pbkdf2"
 )
-
-const (
-	aesKeySize   = 32
-	aesBlockSize = 16
-	pbkdf2Iter   = 50000
-	initialIVStr = "18446744073709551615"
-)
-
-// pbkdf2Salt returns the UTF-16LE encoding of "18446744073709551615" (40 bytes).
-func pbkdf2Salt() []byte {
-	s := initialIVStr
-	salt := make([]byte, len(s)*2)
-	for i, c := range s {
-		binary.LittleEndian.PutUint16(salt[i*2:], uint16(c))
-	}
-	return salt
-}
-
-// DeriveKey derives a 32-byte AES-256 key using PBKDF2-SHA512 with 50,000 iterations.
-func DeriveKey(securityKey string) []byte {
-	return pbkdf2.Key([]byte(securityKey), pbkdf2Salt(), pbkdf2Iter, aesKeySize, sha512.New)
-}
-
-// FixedIV returns the 16-byte IV for AES-CBC (ASCII "1844674407370955").
-func FixedIV() []byte {
-	s := initialIVStr
-	if len(s) > aesBlockSize {
-		s = s[:aesBlockSize]
-	}
-	return []byte(s)
-}
 
 // Get24BitHash computes the MWB magic number from the security key.
 func Get24BitHash(key string) uint32 {
@@ -92,28 +58,4 @@ func ClearStamp(buf []byte) {
 	buf[1] = 0
 	buf[2] = 0
 	buf[3] = 0
-}
-
-// --- PowerToys per-connection key material (PowerToys >= 0.101) ---
-//
-// PowerToys PRs #48742 and #49600 changed the MWB wire crypto:
-//   * every encrypted stream is now prefixed with a 32-byte CLEARTEXT header
-//     holding a random 16-byte PBKDF2 salt followed by a random 16-byte AES IV,
-//     replacing the old fixed salt/IV derived from initialIVStr;
-//   * the PBKDF2 iteration count went from 50,000 to 100,000.
-// The magic number (Get24BitHash) was NOT changed.
-
-const (
-	// SaltSize is the length of the per-connection PBKDF2 salt.
-	SaltSize = 16
-	// HeaderSize is the cleartext salt+IV header sent at the head of each stream.
-	HeaderSize = SaltSize + aesBlockSize
-	// pbkdf2IterV2 matches PowerToys' KeyDerivationIterations.
-	pbkdf2IterV2 = 100000
-)
-
-// DeriveKeyWithSalt derives a 32-byte AES-256 key from the security key and a
-// per-connection salt, mirroring PowerToys' Encryption.GenLegalKey(salt).
-func DeriveKeyWithSalt(securityKey string, salt []byte) []byte {
-	return pbkdf2.Key([]byte(securityKey), salt, pbkdf2IterV2, aesKeySize, sha512.New)
 }
